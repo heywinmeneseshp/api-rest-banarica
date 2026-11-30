@@ -1,5 +1,6 @@
 ﻿const express = require("express");
 const passport = require("passport");
+const { idempotencia } = require('../../middlewares/idempotencia.handler');
 
 const router = express.Router();
 const SeguridadService = require('../../services/seguridad/seguridad.service')
@@ -216,7 +217,8 @@ router.post("/cargar-seriales", permisoSobrescribir, async (req, res, next) => {
 // Actualiza el stock de Seguridad con la cantidad de seriales disponibles (Consulta de disponibles > Resumen).
 router.post("/sincronizar-stock", passport.authenticate('jwt', { session: false }), async (req, res, next) => {
   try {
-    res.json(await service.sincronizarStockDisponible(req.body || {}))
+    const { almacenes, productos, origen } = req.body || {}
+    res.json(await service.sincronizarStockDisponible({ almacenes, productos, origen, username: req.user?.username }))
   } catch (e) {
     next(e)
   }
@@ -379,6 +381,7 @@ router.patch("/actualizar-serial",
 //Insepeccion antinarcoticos
 router.post("/inspeccion-antinarcoticos",
   passport.authenticate('jwt', { session: false }),
+  idempotencia,
   async (req, res, next) => {
     try {
       const body = req.body
@@ -611,6 +614,7 @@ router.post("/inspeccion-vacio-masivo",
  */
 router.post("/inspeccion-vacio",
   passport.authenticate('jwt', { session: false }),
+  idempotencia,
   async (req, res, next) => {
     try {
       const result = await service.crearInspeccionVacio(req.body, req.user);

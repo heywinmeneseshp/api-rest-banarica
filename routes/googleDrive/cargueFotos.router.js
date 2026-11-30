@@ -1,4 +1,5 @@
 const express = require("express");
+const passport = require("passport");
 const multer = require("multer");
 const path = require("path");
 const { cargarEvidenciaLogistica, listarFotosDeCarpeta, obtenerContenidoArchivo } = require('../../services/googleDrive/cargueFotos');
@@ -26,6 +27,27 @@ const upload = multer({
     },
     fileFilter
 });
+
+const jwt = passport.authenticate('jwt', { session: false });
+
+// Fotos tomadas en Inspeccion lleno (o sin internet): llegan con resolver_listado=true y el codigo del
+// contenedor. Aqui se busca su linea del Listado (para marcarla con evidencia) y la semana real del
+// embarque, en vez de la calculada en el celular.
+const resolverListado = async (body) => {
+    if (body.listado_id || String(body.resolver_listado) !== 'true' || !body.contenedor) return;
+    const fila = await db.Listado.findOne({
+        where: { habilitado: true },
+        include: [
+            { model: db.Contenedor, where: { contenedor: String(body.contenedor).trim().toUpperCase() }, required: true },
+            { model: db.Embarque, required: false, include: [{ model: db.semanas, required: false }] },
+        ],
+        order: [['id', 'DESC']],
+    }).catch(() => null);
+    if (!fila) return;
+    body.listado_id = fila.id;
+    const semana = fila.Embarque?.semana?.consecutivo;
+    if (semana) body.semana = semana;
+};
 
 const guardarEstadoEvidencia = async (programacionId, listadoId, resultado, trasladoId) => {
     const detalles = {
@@ -101,8 +123,9 @@ const validarSolicitud = (req, res, archivos) => {
  *     responses:
  *       200: { description: OK }
  */
-router.post('/subir-evidencias', upload.array('fotos', 20), async (req, res, next) => {
+router.post('/subir-evidencias', jwt, upload.array('fotos', 20), async (req, res, next) => {
     try {
+        await resolverListado(req.body);
         const { semana, fecha, item, carpetaID, programacion_id, listado_id, traslado_id } = req.body;
         const archivos = req.files;
 
@@ -146,8 +169,9 @@ router.post('/subir-evidencias', upload.array('fotos', 20), async (req, res, nex
  *     responses:
  *       200: { description: OK }
  */
-router.post('/subir-evidencia', upload.single('foto'), async (req, res, next) => {
+router.post('/subir-evidencia', jwt, upload.single('foto'), async (req, res, next) => {
     try {
+        await resolverListado(req.body);
         const { semana, fecha, item, carpetaID, programacion_id, listado_id, traslado_id } = req.body;
         const archivos = req.file ? [req.file] : [];
 

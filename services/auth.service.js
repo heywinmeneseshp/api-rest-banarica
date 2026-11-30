@@ -26,6 +26,13 @@ class AuthService {
   }
 
 
+  // Huella de la contrasena guardada (no la revela): si cambia, la app olvida el acceso sin internet.
+  async credencialVersion(username) {
+    const fila = await db.usuarios.findOne({ where: { username }, attributes: ['password'], raw: true });
+    if (!fila?.password) return null;
+    return require('crypto').createHash('sha256').update(String(fila.password)).digest('hex').slice(0, 16);
+  }
+
   async getProfile(username) {
     const user = await db.usuarios.findOne({
       where: { username },

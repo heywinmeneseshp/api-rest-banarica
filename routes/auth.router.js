@@ -79,7 +79,7 @@ router.post('/login', (req, res, next) => {
   async (req, res, next) => {
     try {
       const profile = await service.getProfile(req.user.username)
-      res.json(profile);
+      res.json({ ...profile, credencial_version: await service.credencialVersion(req.user.username) });
     } catch (err) {
       next(err);
     }

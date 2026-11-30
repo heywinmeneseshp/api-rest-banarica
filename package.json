@@ -7,7 +7,7 @@
     "node": "20.x"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --test \"tests/**/*.test.js\"",
     "dev": "nodemon index.js",
     "start": "node index.js",
     "migrations:generate": "sequelize-cli migration:generate --name",

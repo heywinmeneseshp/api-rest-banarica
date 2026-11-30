@@ -774,7 +774,7 @@ class SeguridadService {
   // Pone el stock de los articulos de Seguridad con serial igual a la cantidad de seriales DISPONIBLES
   // (available = true) de cada almacen. Se hace con una sola consulta agrupada (no una por articulo).
   // Los articulos sin serial (cuyo stock no sale de seriales) no se tocan.
-  async sincronizarStockDisponible({ almacenes = [], productos = [] } = {}) {
+  async sincronizarStockDisponible({ almacenes = [], productos = [], username = null, origen = 'Ajuste con seriales disponibles' } = {}) {
     const filtroAlm = almacenes.length ? 'AND s.cons_almacen IN (:almacenes)' : '';
     const filtroProd = productos.length ? 'AND s.cons_producto IN (:productos)' : '';
     const filas = await db.sequelize.query(`
@@ -797,6 +797,11 @@ class SeguridadService {
         for (const c of cambios) {
           await db.sequelize.query('UPDATE stocks SET cantidad = :cantidad, updatedAt = NOW() WHERE id = :id',
             { replacements: { cantidad: Number(c.disponibles), id: c.id }, transaction: t });
+          // Rastro del ajuste: quien, cuando y cuanto habia antes.
+          await db.sequelize.query(
+            'INSERT INTO stock_ajustes (cons_almacen, cons_producto, anterior, nuevo, origen, username, createdAt, updatedAt) VALUES (:alm, :prod, :ant, :nuevo, :origen, :username, NOW(), NOW())',
+            { replacements: { alm: c.cons_almacen, prod: c.cons_producto, ant: Number(c.cantidad), nuevo: Number(c.disponibles), origen, username }, transaction: t },
+          );
         }
         await t.commit();
       } catch (e) {

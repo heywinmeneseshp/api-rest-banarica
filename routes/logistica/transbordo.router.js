@@ -1,4 +1,5 @@
 const express = require('express');
+const { idempotencia } = require('../../middlewares/idempotencia.handler');
 const TransbordoService = require('../../services/logistica/transbordo.service.js');
 
 const router = express.Router();
@@ -94,7 +95,7 @@ router.get('/:id', async (req, res, next) => {
  *     responses:
  *       200: { description: OK }
  */
-router.post('/', async (req, res, next) => {
+router.post('/', idempotencia, async (req, res, next) => {
   try {
     const body = req.body;
     const transbordoNuevo = await service.create(body);
