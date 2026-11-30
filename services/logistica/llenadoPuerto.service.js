@@ -55,8 +55,10 @@ class LlenadoPuertoService {
   async catalogos(user, opciones = {}) {
     const hoy = hoyISO();
     const nSemanas = Math.min(Math.max(parseInt(opciones.semanas, 10) || 0, 0), 8);
+    // Con "semanas" (paquete offline de app-banarica): esas semanas hacia atras, la actual y esas
+    // mismas hacia adelante (los llenados suelen ser de bookings de la semana siguiente).
     const desde = sumarDias(hoy, nSemanas ? -7 * nSemanas : -DIAS_VENTANA);
-    const hasta = nSemanas ? hoy : sumarDias(hoy, DIAS_VENTANA);
+    const hasta = sumarDias(hoy, nSemanas ? 7 * nSemanas : DIAS_VENTANA);
 
     const semanasTodas = await db.semanas.findAll({
       where: { fecha_fin: { [Op.gte]: desde }, fecha_inicio: { [Op.lte]: hasta } },
@@ -64,7 +66,7 @@ class LlenadoPuertoService {
       order: [['fecha_inicio', 'ASC']],
       raw: true,
     });
-    const semanas = nSemanas ? semanasTodas.slice(-nSemanas) : semanasTodas;
+    const semanas = semanasTodas;
     const idsSemana = semanas.map((s) => s.id);
 
     const embarques = idsSemana.length ? await db.Embarque.findAll({
