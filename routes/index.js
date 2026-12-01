@@ -68,6 +68,8 @@ const carruselRouter = require('./carrusel.router.js');
 const empresaRouter = require('./configuracion/empresa.router.js');
 //GOOGLE DRIVE
 const googleDriveRouter = require('./googleDrive/cargueFotos.router.js');
+//ASISTENTE IA
+const asistenteRouter = require('./ai/asistente.router.js');
 
 
 function routerApi(app) {
@@ -141,6 +143,8 @@ function routerApi(app) {
   router.use('/confi', confiRouter);
    //GOOGLEDRIVE
   router.use('/googleDrive', googleDriveRouter);
+  //ASISTENTE IA (solo lectura sobre la base de datos)
+  router.use('/asistente', asistenteRouter);
 
 }
 

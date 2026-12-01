@@ -12,6 +12,7 @@
     "start": "node index.js",
     "migrations:generate": "sequelize-cli migration:generate --name",
     "db:seed:initial": "sequelize-cli db:seed --seed 20260418180000-initial-bootstrap.js",
+    "db:crear-usuario-lectura": "node scripts/crear-usuario-lectura.js",
     "lint": "eslint"
   },
   "author": "Heywin Meneses",
@@ -32,6 +33,7 @@
     "multer": "^2.1.1",
     "mysql2": "^2.3.3",
     "nodemailer": "^6.7.8",
+    "openai": "^4.104.0",
     "passport": "^0.6.0",
     "passport-jwt": "^4.0.0",
     "passport-local": "^1.0.0",
