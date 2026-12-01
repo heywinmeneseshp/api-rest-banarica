@@ -45,17 +45,17 @@ const ESQUEMAS_PROHIBIDOS = /\b(information_schema|mysql|performance_schema|sys)
 const MAPA_ESQUEMA = `
 TABLAS PRINCIPALES (columnas utiles; las fechas son DATE/DATETIME):
 - semanas(id, consecutivo "S48-2026", semana, anho, fecha_inicio, fecha_fin)
-- embarques(id, id_semana->semanas.id, id_cliente->clientes.id, id_destino->destinos.id, id_naviera->navieras.id, id_buque->buques.id, booking, bl, viaje, fecha_zarpe "zarpe", fecha_arribo "descargue en destino", habilitado)
-- clientes(id, cod "consignee", razon_social, pais) · destinos(id, destino, pais) · navieras(id, navieras, cod) · buques(id, buque, id_naviera)
+- Embarques(id, id_semana->semanas.id, id_cliente->clientes.id, id_destino->destinos.id, id_naviera->navieras.id, id_buque->buques.id, booking, bl, viaje, fecha_zarpe "zarpe", fecha_arribo "descargue en destino", habilitado)
+- clientes(id, cod "consignee", razon_social, pais) · Destinos(id, destino, pais) · Navieras(id, navieras, cod) · Buques(id, buque, id_naviera)
   OJO: el nombre de la naviera es navieras.navieras, el del buque buques.buque, el del destino destinos.destino. Esas tablas NO tienen columna "nombre".
-- contenedors(id, contenedor "ABCD1234567", habilitado)
-- listados(id, fecha, id_embarque->embarques.id, id_contenedor->contenedors.id, id_lugar_de_llenado->almacenes.id "finca/productor", id_producto->combos.id, cajas_unidades, transbordado, habilitado) = lineas de llenado: un contenedor puede tener varias (una por producto/finca)
+- Contenedors(id, contenedor "ABCD1234567", habilitado)
+- Listados(id, fecha, id_embarque->embarques.id, id_contenedor->contenedors.id, id_lugar_de_llenado->almacenes.id "finca/productor", id_producto->combos.id, cajas_unidades, transbordado, habilitado) = lineas de llenado: un contenedor puede tener varias (una por producto/finca)
 - combos(id, nombre "producto de fruta/caja", id_cliente, cajas_por_palet)
 - almacenes(id, consecutivo "codigo", nombre "finca o bodega")
-- inspeccions(id, id_contenedor->contenedors.id, fecha_inspeccion, zona "Inspeccion vacio" | otras = INSPECCION ANTINARCOTICOS (contenedor lleno), agente, hora_inicio, hora_fin, habilitado)
-- rechazos(id, id_contenedor, id_producto->combos.id, id_motivo_de_rechazo->motivoderechazos.id, cantidad "cajas", cod_productor, fecha_rechazo, eliminado)
-- motivoderechazos(id, motivo_rechazo)
-- transbordos(id, id_contenedor_viejo, id_contenedor_nuevo, fecha_transbordo)
+- Inspeccions(id, id_contenedor->contenedors.id, fecha_inspeccion, zona "Inspeccion vacio" | otras = INSPECCION ANTINARCOTICOS (contenedor lleno), agente, hora_inicio, hora_fin, habilitado)
+- Rechazos(id, id_contenedor, id_producto->combos.id, id_motivo_de_rechazo->motivoderechazos.id, cantidad "cajas", cod_productor, fecha_rechazo, eliminado)
+- MotivoDeRechazos(id, motivo_rechazo)
+- Transbordos(id, id_contenedor_viejo, id_contenedor_nuevo, fecha_transbordo)
 - productos(id, consecutivo, name, cons_categoria->categorias.consecutivo, serial "1=se controla por serial") = insumos (bolsas, precintos, termografos...)
 - categorias(consecutivo, nombre)  ("Seguridad" = insumos de seguridad)
 - serial_de_articulos(id, serial, bag_pack "kit", cons_producto->productos.consecutivo, cons_almacen->almacenes.consecutivo, available "1=disponible", id_contenedor, fecha_de_uso, dado_de_baja)
@@ -66,14 +66,16 @@ TABLAS PRINCIPALES (columnas utiles; las fechas son DATE/DATETIME):
 - productos_viajes(programacion_id, producto_id->combos.id, cantidad) · rutas(id, ubicacion1, ubicacion2, km) · ubicaciones(id, ubicacion, cod)
 - vehiculos(id, placa, conductor_id, combustible, transportadoraId) · conductores(id, conductor) · transportadoras · tanqueos(fecha, vehiculo_id, tanqueo "galones", costo)
 - traslados(consecutivo, origen, destino, semana, estado, fecha_salida, fecha_entrada)
-- registrotemperaturas(id_serial_articulo->serial_de_articulos.id, fecha, hora, temperatura) = lecturas de termografos
+- RegistroTemperaturas(id_serial_articulo->serial_de_articulos.id, fecha, hora, temperatura) = lecturas de termografos
 - costos_facturas(fecha, tipo, numero_factura, nit_proveedor, total, estado) = facturacion de costos logisticos
 - pedidos_proveedor, stock_ajustes, notificaciones, comunicados: otras tablas disponibles.
 
 NOMBRES QUE CONFUNDEN: contenedors.contenedor (codigo), combos.nombre (producto de fruta), productos.name (insumo), almacenes.nombre (finca/bodega).
 
+NOMBRES DE TABLA: respeta mayusculas y minusculas EXACTAS (el servidor las distingue): Contenedors, Listados, Embarques, Buques, Destinos, Navieras, Inspeccions, Rechazos, MotivoDeRechazos, RegistroTemperaturas, Transbordos; el resto en minuscula.
+
 RELACIONES TIPICAS
-- Contenedores de una semana: listados l JOIN embarques e ON e.id=l.id_embarque JOIN semanas s ON s.id=e.id_semana JOIN contenedors c ON c.id=l.id_contenedor WHERE s.consecutivo='S48-2026' AND l.habilitado=1. Contar contenedores con COUNT(DISTINCT l.id_contenedor).
+- Contenedores de una semana: listados l JOIN Embarques e ON e.id=l.id_embarque JOIN semanas s ON s.id=e.id_semana JOIN Contenedors c ON c.id=l.id_contenedor WHERE s.consecutivo='S48-2026' AND l.habilitado=1. Contar contenedores con COUNT(DISTINCT l.id_contenedor).
 - Por naviera/cliente/destino: desde embarques con sus JOIN. Cajas: SUM(l.cajas_unidades).
 - Stock disponible de un insumo: SUM(st.cantidad) de stocks st JOIN productos p ON p.consecutivo=st.cons_producto WHERE (st.isBlock IS NULL OR st.isBlock=0), agrupado por producto (y por almacen si lo piden). Es en unidades, no en cajas.
 - Insumos de seguridad: JOIN categorias c ON c.consecutivo=p.cons_categoria AND c.nombre='Seguridad'.
@@ -449,9 +451,9 @@ async function fichaContenedor(codigo, usuario = null) {
 
   // Exacto primero; si no, coincidencias parciales (p. ej. solo los numeros).
   // Los contenedores inhabilitados no se tienen en cuenta (como en el resto de la app).
-  let contenedores = await q('SELECT id, contenedor, habilitado, hora_revision_puerto FROM contenedors WHERE contenedor = :cod AND (habilitado IS NULL OR habilitado = 1) ORDER BY id', { cod });
+  let contenedores = await q('SELECT id, contenedor, habilitado, hora_revision_puerto FROM Contenedors WHERE contenedor = :cod AND (habilitado IS NULL OR habilitado = 1) ORDER BY id', { cod });
   if (!contenedores.length) {
-    contenedores = await q('SELECT id, contenedor, habilitado, hora_revision_puerto FROM contenedors WHERE contenedor LIKE :patron AND (habilitado IS NULL OR habilitado = 1) ORDER BY id DESC LIMIT 20', { patron: `%${cod}%` });
+    contenedores = await q('SELECT id, contenedor, habilitado, hora_revision_puerto FROM Contenedors WHERE contenedor LIKE :patron AND (habilitado IS NULL OR habilitado = 1) ORDER BY id DESC LIMIT 20', { patron: `%${cod}%` });
     if (!contenedores.length) return { encontrado: false, mensaje: `No hay ningun contenedor habilitado con el codigo ${cod}.` };
     const codigos = [...new Set(contenedores.map((x) => x.contenedor))];
     if (codigos.length > 1) {
@@ -472,31 +474,31 @@ async function fichaContenedor(codigo, usuario = null) {
               DATE(e.fecha_zarpe) fecha_zarpe, DATE(e.fecha_arribo) fecha_descargue,
               n.navieras naviera, b.buque, d.destino, a.consecutivo finca_codigo, a.nombre finca, co.nombre producto,
               l.cajas_unidades cajas, l.transbordado, l.evidencia_cargada, l.evidencia_total_fotos fotos
-       FROM listados l
-       LEFT JOIN embarques e ON e.id = l.id_embarque
+       FROM Listados l
+       LEFT JOIN Embarques e ON e.id = l.id_embarque
        LEFT JOIN semanas s ON s.id = e.id_semana
        LEFT JOIN clientes cl ON cl.id = e.id_cliente
-       LEFT JOIN navieras n ON n.id = e.id_naviera
-       LEFT JOIN buques b ON b.id = e.id_buque
-       LEFT JOIN destinos d ON d.id = e.id_destino
+       LEFT JOIN Navieras n ON n.id = e.id_naviera
+       LEFT JOIN Buques b ON b.id = e.id_buque
+       LEFT JOIN Destinos d ON d.id = e.id_destino
        LEFT JOIN almacenes a ON a.id = l.id_lugar_de_llenado
        LEFT JOIN combos co ON co.id = l.id_producto
        WHERE l.id_contenedor IN (:ids) AND (l.habilitado IS NULL OR l.habilitado = 1)
        ORDER BY l.fecha, l.id`, { ids }),
     q(`SELECT DATE(fecha_inspeccion) fecha, zona, agente, hora_inicio, hora_fin, habilitado, LEFT(observaciones, 300) observaciones
-       FROM inspeccions WHERE id_contenedor IN (:ids) ORDER BY fecha_inspeccion, id`, { ids }),
+       FROM Inspeccions WHERE id_contenedor IN (:ids) ORDER BY fecha_inspeccion, id`, { ids }),
     q(`SELECT sa.id, sa.serial, sa.bag_pack kit, sa.cons_producto, p.name producto, sa.cons_almacen almacen,
               DATE(sa.fecha_de_uso) fecha_uso, sa.ubicacion_en_contenedor ubicacion, sa.revisado, sa.dado_de_baja
        FROM serial_de_articulos sa LEFT JOIN productos p ON p.consecutivo = sa.cons_producto
        WHERE sa.id_contenedor IN (:ids) ORDER BY p.name, sa.serial`, { ids }),
     q(`SELECT DATE(r.fecha_rechazo) fecha, co.nombre producto, m.motivo_rechazo motivo, r.cantidad cajas,
               r.serial_palet pallet, r.cod_productor productor
-       FROM rechazos r LEFT JOIN combos co ON co.id = r.id_producto LEFT JOIN motivoderechazos m ON m.id = r.id_motivo_de_rechazo
+       FROM Rechazos r LEFT JOIN combos co ON co.id = r.id_producto LEFT JOIN MotivoDeRechazos m ON m.id = r.id_motivo_de_rechazo
        WHERE r.id_contenedor IN (:ids) AND (r.eliminado IS NULL OR r.eliminado = 0) ORDER BY r.fecha_rechazo`, { ids }),
     q(`SELECT t.razon_social FROM carrusels ca JOIN transportadoras t ON t.id = ca.id_transportadora
        WHERE ca.id_contenedor IN (:ids) ORDER BY ca.id DESC LIMIT 1`, { ids }),
     q(`SELECT DATE(tr.fecha_transbordo) fecha, cv.contenedor desde, cn.contenedor hacia
-       FROM transbordos tr LEFT JOIN contenedors cv ON cv.id = tr.id_contenedor_viejo LEFT JOIN contenedors cn ON cn.id = tr.id_contenedor_nuevo
+       FROM Transbordos tr LEFT JOIN Contenedors cv ON cv.id = tr.id_contenedor_viejo LEFT JOIN Contenedors cn ON cn.id = tr.id_contenedor_nuevo
        WHERE tr.id_contenedor_viejo IN (:ids) OR tr.id_contenedor_nuevo IN (:ids) ORDER BY tr.fecha_transbordo`, { ids }),
     q(`SELECT DATE(pr.fecha) fecha, pr.semana, pr.movimiento, v.placa vehiculo, co.conductor,
               u1.ubicacion origen, u2.ubicacion destino, pr.llegada_origen, pr.salida_origen, pr.llegada_destino, pr.salida_destino
@@ -529,7 +531,7 @@ async function fichaContenedor(codigo, usuario = null) {
     const [lecturas] = await q(
       `SELECT COUNT(*) total, MIN(temperatura) minima, MAX(temperatura) maxima, ROUND(AVG(temperatura), 1) promedio,
               MIN(CONCAT(fecha, ' ', hora)) primera, MAX(CONCAT(fecha, ' ', hora)) ultima
-       FROM registrotemperaturas WHERE id_serial_articulo = :id`, { id: t.id });
+       FROM RegistroTemperaturas WHERE id_serial_articulo = :id`, { id: t.id });
     termografos.push({
       serial: t.serial,
       lecturas: Number(lecturas?.total || 0),
@@ -608,7 +610,7 @@ async function fichaTermografo(serial, usuario = null) {
     `SELECT sa.id, sa.serial, sa.id_contenedor, c.contenedor, p.name producto
      FROM serial_de_articulos sa
      LEFT JOIN productos p ON p.consecutivo = sa.cons_producto
-     LEFT JOIN contenedors c ON c.id = sa.id_contenedor AND (c.habilitado IS NULL OR c.habilitado = 1)
+     LEFT JOIN Contenedors c ON c.id = sa.id_contenedor AND (c.habilitado IS NULL OR c.habilitado = 1)
      WHERE sa.serial = :cod OR sa.serial LIKE :patron
      ORDER BY (sa.serial = :cod) DESC, sa.id DESC LIMIT 10`,
     { replacements: { cod, patron: `%${cod}%` }, type: QueryTypes.SELECT },
@@ -637,12 +639,12 @@ async function fichaBooking(codigo) {
 
   const baseEmbarque = `SELECT e.id, e.booking, e.bl, e.viaje, s.consecutivo semana, cl.cod consignee, cl.razon_social cliente,
             n.navieras naviera, b.buque, d.destino, DATE(e.fecha_zarpe) zarpe, DATE(e.fecha_arribo) arribo_descargue, e.habilitado
-     FROM embarques e
+     FROM Embarques e
      LEFT JOIN semanas s ON s.id = e.id_semana
      LEFT JOIN clientes cl ON cl.id = e.id_cliente
-     LEFT JOIN navieras n ON n.id = e.id_naviera
-     LEFT JOIN buques b ON b.id = e.id_buque
-     LEFT JOIN destinos d ON d.id = e.id_destino`;
+     LEFT JOIN Navieras n ON n.id = e.id_naviera
+     LEFT JOIN Buques b ON b.id = e.id_buque
+     LEFT JOIN Destinos d ON d.id = e.id_destino`;
   let embarques = await q(`${baseEmbarque} WHERE UPPER(e.booking) = :cod OR UPPER(e.bl) = :cod ORDER BY e.id DESC`, { cod });
   if (!embarques.length) {
     embarques = await q(`${baseEmbarque} WHERE UPPER(e.booking) LIKE :p OR UPPER(e.bl) LIKE :p ORDER BY e.id DESC LIMIT 10`, { p: `%${cod}%` });
@@ -656,15 +658,15 @@ async function fichaBooking(codigo) {
   const [lineas, programado, antinarcoticos] = await Promise.all([
     q(`SELECT c.id id_contenedor, c.contenedor, c.habilitado contenedor_habilitado, DATE(l.fecha) fecha_llenado,
               a.nombre finca, co.nombre producto, l.cajas_unidades cajas, l.transbordado
-       FROM listados l
-       JOIN contenedors c ON c.id = l.id_contenedor AND (c.habilitado IS NULL OR c.habilitado = 1)
+       FROM Listados l
+       JOIN Contenedors c ON c.id = l.id_contenedor AND (c.habilitado IS NULL OR c.habilitado = 1)
        LEFT JOIN almacenes a ON a.id = l.id_lugar_de_llenado
        LEFT JOIN combos co ON co.id = l.id_producto
        WHERE l.id_embarque IN (:ids) AND (l.habilitado IS NULL OR l.habilitado = 1)
        ORDER BY c.contenedor, l.id`, { ids }),
     q(`SELECT COALESCE(SUM(pc.cajas), 0) cajas, COUNT(*) filas FROM programacion_corte pc WHERE pc.id_embarque IN (:ids)`, { ids }),
     q(`SELECT i.id_contenedor, MAX(DATE(i.fecha_inspeccion)) fecha
-       FROM inspeccions i JOIN listados l ON l.id_contenedor = i.id_contenedor AND (l.habilitado IS NULL OR l.habilitado = 1)
+       FROM Inspeccions i JOIN Listados l ON l.id_contenedor = i.id_contenedor AND (l.habilitado IS NULL OR l.habilitado = 1)
        WHERE l.id_embarque IN (:ids) AND (i.zona IS NULL OR i.zona <> 'Inspeccion vacio')
        GROUP BY i.id_contenedor`, { ids }),
   ]);
@@ -675,7 +677,7 @@ async function fichaBooking(codigo) {
   const idsContenedores = [...new Set(lineas.map((l) => l.id_contenedor))];
   const termos = idsContenedores.length ? await q(
     `SELECT sa.id, sa.serial, sa.id_contenedor,
-            (SELECT COUNT(*) FROM registrotemperaturas rt WHERE rt.id_serial_articulo = sa.id) lecturas
+            (SELECT COUNT(*) FROM RegistroTemperaturas rt WHERE rt.id_serial_articulo = sa.id) lecturas
      FROM serial_de_articulos sa JOIN productos p ON p.consecutivo = sa.cons_producto
      WHERE sa.id_contenedor IN (:idsContenedores) AND p.name LIKE '%TERMOGR%'`, { idsContenedores }) : [];
   const termosPorCont = new Map();
