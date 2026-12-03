@@ -105,6 +105,30 @@ class VuceService {
         },
       ],
     }) : [];
+    // Sellos: seriales asignados al contenedor (los del Listado), filtrados por los productos configurados.
+    const serialesContenedor = idsContenedor.size ? await db.serial_de_articulos.findAll({
+      where: {
+        id_contenedor: { [Op.in]: [...idsContenedor] },
+        [Op.or]: [{ dado_de_baja: false }, { dado_de_baja: null }],
+        ...(productosSello.size ? { cons_producto: { [Op.in]: [...productosSello] } } : {}),
+      },
+      attributes: ['serial', 'id_contenedor', 'cons_producto'],
+      order: [['serial', 'ASC']],
+    }) : [];
+    const serialesPorContenedor = new Map();
+    serialesContenedor.forEach((sr) => {
+      if (!serialesPorContenedor.has(sr.id_contenedor)) serialesPorContenedor.set(sr.id_contenedor, []);
+      serialesPorContenedor.get(sr.id_contenedor).push(texto(sr.serial));
+    });
+
+    // SAE/anuncio: el de la linea del Listado (id_sae) o, si no tiene, el del embarque.
+    const idsSae = [...new Set(listados.map((l) => l.id_sae).filter(Boolean))];
+    const saePorId = new Map();
+    if (idsSae.length) {
+      (await db.SAE.findAll({ where: { id: { [Op.in]: idsSae } }, attributes: ['id', 'sae', 'anuncio'] }))
+        .forEach((x) => saePorId.set(x.id, x));
+    }
+
     const listadosPorContenedor = new Map();
     listados.forEach((l) => {
       if (!listadosPorContenedor.has(l.id_contenedor)) listadosPorContenedor.set(l.id_contenedor, []);
@@ -117,7 +141,10 @@ class VuceService {
       const ids = new Set();
       progs.forEach((p) => (p.contenedores_vinculados || []).forEach((v) => ids.add(v.id_contenedor)));
       const lineas = [...ids].flatMap((id) => listadosPorContenedor.get(id) || []);
-      const sellos = this.sellos(progs, productosSello);
+      const sellos = [...new Set([
+        ...[...ids].flatMap((id) => serialesPorContenedor.get(id) || []),
+        ...this.sellos(progs, productosSello),
+      ])];
       const movimiento = [...new Set(progs.map((p) => this.nombreMovimiento(p)).filter(Boolean))].join(', ');
 
       if (!lineas.length) {
@@ -136,9 +163,14 @@ class VuceService {
         const semana = texto(emb?.semana?.consecutivo || emb?.semana?.semana);
         const clave = `${codigo}|${naviera}|${semana}`;
         if (!grupos.has(clave)) {
-          grupos.set(clave, { naviera, semana, buques: new Set(), bookings: new Set(), fecha: '', neto: 0, bruto: 0, cajas: 0 });
+          grupos.set(clave, { naviera, semana, saes: new Set(), anuncios: new Set(), buques: new Set(), bookings: new Set(), fecha: '', neto: 0, bruto: 0, cajas: 0 });
         }
         const g = grupos.get(clave);
+        const saeLinea = saePorId.get(l.id_sae);
+        const sae = texto(saeLinea?.sae || emb?.sae);
+        const anuncio = texto(saeLinea?.anuncio || emb?.anuncio);
+        if (sae) g.saes.add(sae);
+        if (anuncio) g.anuncios.add(anuncio);
         if (emb?.Buque?.buque) g.buques.add(texto(emb.Buque.buque));
         if (emb?.booking) g.bookings.add(texto(emb.booking));
         const f = fechaISO(l.fecha);
@@ -154,6 +186,8 @@ class VuceService {
           contenedor: codigo,
           naviera: g.naviera,
           semana: g.semana,
+          sae: [...g.saes].join(', '),
+          anuncio: [...g.anuncios].join(', '),
           buque: [...g.buques].join(', '),
           booking: [...g.bookings].join(', '),
           fecha_embarque: g.fecha,
@@ -247,12 +281,14 @@ class VuceService {
     return resultado;
   }
 
-  filaBase({ clave, contenedor, naviera = '', semana = '', buque = '', booking = '', fecha_embarque = '', cajas = 0,
+  filaBase({ clave, contenedor, sae = '', anuncio = '', naviera = '', semana = '', buque = '', booking = '', fecha_embarque = '', cajas = 0,
     peso_neto = null, peso_bruto = null, placas = [], sellos = [], movimiento = '', nota = '' }) {
     const ultima = placas[placas.length - 1] || {};
     return {
       clave,
       contenedor,
+      sae,
+      anuncio,
       naviera,
       semana,
       buque,

@@ -4,6 +4,8 @@ const db = require('../../models');
 const { normalizeRole, ROLES } = require('../../middlewares/auth.handler');
 const { toColombiaDate, toColombiaIso } = require('../../utils/dates');
 
+const AlertaCambioVehiculoService = require('./alertaCambioVehiculo.service');
+const alertaCambioVehiculo = new AlertaCambioVehiculoService();
 const ESTADO_LISTADO_PENDIENTE = 'pendiente';
 const ESTADO_LISTADO_ACTUALIZADO = 'actualizado';
 
@@ -471,6 +473,16 @@ class ProgramacionService {
       datosAnteriores,
       datosNuevos: actualizado ? actualizado.toJSON() : { ...datosAnteriores, ...nextChanges },
     });
+
+    // Aviso por correo si cambio placa/conductor u otro vehiculo en una linea ya actualizada.
+    // Sin await: el correo nunca demora ni hace fallar la edicion.
+    if ('vehiculo_id' in changes || 'conductor_id' in changes || 'vehiculos_recogida' in changes) {
+      alertaCambioVehiculo.notificar({
+        antes: datosAnteriores,
+        despues: actualizado ? actualizado.toJSON() : { ...datosAnteriores, ...nextChanges },
+        usuario,
+      });
+    }
 
     // El estado_listado es por grupo (mismo contenedor+fecha), no por linea:
     // la sincronizacion hacia Listado compite por las mismas lineas de

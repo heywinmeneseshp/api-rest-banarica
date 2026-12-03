@@ -88,6 +88,22 @@ router.post("/vuce", passport.authenticate("jwt", { session: false }), async (re
   }
 });
 
+// Usuarios con correo, para elegir quienes reciben la alerta de cambio de placa/conductor (VUCE).
+router.get("/vuce/usuarios", passport.authenticate("jwt", { session: false }), async (req, res, next) => {
+  try {
+    const db = require("../../models");
+    const { Op } = require("sequelize");
+    const usuarios = await db.usuarios.findAll({
+      where: { email: { [Op.and]: [{ [Op.ne]: null }, { [Op.ne]: "" }] }, [Op.or]: [{ isBlock: false }, { isBlock: null }] },
+      attributes: ["username", "nombre", "apellido", "email"],
+      order: [["nombre", "ASC"]],
+    });
+    res.json(usuarios);
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.post("/paginar", passport.authenticate("jwt", { session: false }), async (req, res, next) => {
   try {
     const { page, limit } = req.query;
