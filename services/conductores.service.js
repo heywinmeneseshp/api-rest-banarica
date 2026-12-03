@@ -42,6 +42,27 @@ class ConductoresService {
     return item;
   }
 
+  // Cedula sin puntos, espacios ni guiones: "1.082.867.730" == "1082867730".
+  normalizarCedula(valor) {
+    return String(valor || '').replace(/[\s.\-,]/g, '').toUpperCase();
+  }
+
+  async findByCedula(cedula, excluirId = null) {
+    const limpia = this.normalizarCedula(cedula);
+    if (!limpia) return null;
+    const where = {
+      [Op.and]: [
+        db.sequelize.where(
+          db.sequelize.fn('REPLACE', db.sequelize.fn('REPLACE', db.sequelize.fn('REPLACE', db.sequelize.fn('REPLACE',
+            db.sequelize.fn('UPPER', db.sequelize.col('licencia')), '.', ''), ' ', ''), '-', ''), ',', ''),
+          limpia
+        ),
+      ],
+    };
+    if (excluirId) where[Op.and].push({ id: { [Op.ne]: excluirId } });
+    return db.conductores.findOne({ where, order: [['id', 'ASC']] });
+  }
+
   normalizePayload(data = {}, partial = false) {
     const payload = {};
     const assignIfPresent = (field, value) => {
@@ -55,7 +76,7 @@ class ConductoresService {
     assignIfPresent('cons_transportadora', String(data?.cons_transportadora || '').trim());
     assignIfPresent('email', String(data?.email || '').trim());
     assignIfPresent('tel', String(data?.tel || data?.telefono || '').trim());
-    assignIfPresent('licencia', String(data?.licencia || '').trim());
+    assignIfPresent('licencia', this.normalizarCedula(data?.licencia));
     assignIfPresent('isBlock', Boolean(data?.isBlock));
 
     Object.keys(payload).forEach((key) => {
@@ -68,6 +89,18 @@ class ConductoresService {
   }
 
   async create(data) {
+    // No pueden existir dos conductores con la misma cedula: si ya existe, se actualiza ese conductor.
+    const existente = await this.findByCedula(data?.licencia);
+    if (existente) {
+      const cambios = this.normalizePayload(data);
+      delete cambios.consecutivo;
+      Object.keys(cambios).forEach((k) => {
+        if (k !== 'isBlock' && (cambios[k] === '' || cambios[k] == null)) delete cambios[k];
+      });
+      await existente.update(cambios);
+      return existente;
+    }
+
     const consecutivo = data?.consecutivo
       ? String(data.consecutivo).trim().toUpperCase()
       : await this.buildConsecutivo();
@@ -106,9 +139,14 @@ class ConductoresService {
     try {
       const item = await this.findByIdentifier(identifier);
       const payload = this.normalizePayload(changes, true);
+      if (payload.licencia) {
+        const otro = await this.findByCedula(payload.licencia, item.id);
+        if (otro) throw boom.conflict(`Ya existe otro conductor con la cedula ${payload.licencia} (${otro.conductor})`);
+      }
       await item.update(payload);
       return { message: "El item fue actualizado", id: item.id, consecutivo: item.consecutivo, changes: payload }
     } catch (error) {
+      if (error?.isBoom) throw error;
       throw boom.badRequest(error);
     }
   };

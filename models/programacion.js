@@ -20,6 +20,11 @@ module.exports = (sequelize, DataTypes) => {
         as: 'seriales_programador'
       });
 
+      programacion.hasMany(models.programacion_contenedor, {
+        foreignKey: 'programacion_id',
+        as: 'contenedores_vinculados'
+      });
+
       programacion.hasOne(models.conductores, {
         foreignKey: "id",
         sourceKey: "conductor_id",

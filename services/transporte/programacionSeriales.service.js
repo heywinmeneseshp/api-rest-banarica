@@ -321,12 +321,29 @@ class ProgramacionSerialesService {
       return null;
     }
 
+    // Si hay registros repetidos con el mismo codigo, se prefiere el habilitado y el mas reciente.
     const contenedor = await db.Contenedor.findOne({
       where: { contenedor: contenedorCodigo },
+      order: [['habilitado', 'DESC'], ['id', 'DESC']],
       transaction
     });
 
     return contenedor?.id || null;
+  }
+
+  // Relacion programacion <-> contenedor (tabla programacion_contenedores): deja activa solo la
+  // del contenedor actual del movimiento.
+  async vincularProgramacionContenedor(programacionId, contenedorId, codigo, transaction) {
+    await db.programacion_contenedor.update(
+      { activo: false },
+      { where: { programacion_id: programacionId, id_contenedor: { [Op.ne]: contenedorId }, activo: true }, transaction }
+    );
+    const existente = await db.programacion_contenedor.findOne({
+      where: { programacion_id: programacionId, id_contenedor: contenedorId }, transaction
+    });
+    const datos = { activo: true, contenedor: String(codigo || '').trim().toUpperCase() || existente?.contenedor || null };
+    if (existente) await existente.update(datos, { transaction });
+    else await db.programacion_contenedor.create({ programacion_id: programacionId, id_contenedor: contenedorId, ...datos }, { transaction });
   }
 
   async vincularContenedores(payload) {
@@ -349,6 +366,8 @@ class ProgramacionSerialesService {
         if (!contenedorId) {
           continue;
         }
+
+        await this.vincularProgramacionContenedor(programacionId, contenedorId, row.contenedor, transaction);
 
         const relaciones = await db.programacion_serial.findAll({
           where: {

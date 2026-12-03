@@ -5,6 +5,8 @@ const itemService = require("../../services/transporte/programaciones.service");
 const env = require("../../config/env");
 const router = express.Router();
 const service = new itemService();
+const VuceService = require("../../services/transporte/vuce.service");
+const vuceService = new VuceService(service);
 
 /**
  * @swagger
@@ -69,6 +71,23 @@ router.get("/", async (req, res, next) => {
  *       200:
  *         description: Pagina de resultados
  */
+/**
+ * @swagger
+ * /programaciones/vuce:
+ *   post:
+ *     summary: Informe VUCE del dia (contenedores o movimientos sin contenedor)
+ *     tags: [Programaciones]
+ *     responses:
+ *       200: { description: OK }
+ */
+router.post("/vuce", passport.authenticate("jwt", { session: false }), async (req, res, next) => {
+  try {
+    res.json(await vuceService.generar(req.body || {}, req.user));
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.post("/paginar", passport.authenticate("jwt", { session: false }), async (req, res, next) => {
   try {
     const { page, limit } = req.query;

@@ -1,0 +1,277 @@
+const boom = require('@hapi/boom');
+const { Op } = require('sequelize');
+const db = require('../../models');
+
+// Informe VUCE del Programador: contenedores (o movimientos sin contenedor) de un dia con los datos
+// que pide la VUCE. El contenedor se toma de la relacion programacion_contenedores (se llena al
+// "Actualizar pendientes"), y de ahi el Listado (naviera, buque, booking, semana, pesos) y los
+// sellos (seriales del programador). Por contenedor se muestra la ULTIMA placa registrada y la
+// lista completa de placas.
+
+const texto = (v) => String(v ?? '').trim();
+const fechaISO = (v) => {
+  if (!v) return '';
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? texto(v).slice(0, 10) : d.toISOString().slice(0, 10);
+};
+const siguienteDia = (f) => {
+  const d = new Date(`${f}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+};
+const parseRecogida = (valor) => {
+  try {
+    const items = JSON.parse(valor || '[]');
+    return Array.isArray(items) ? items : [];
+  } catch {
+    return [];
+  }
+};
+
+class VuceService {
+  constructor(programacionesService) {
+    this.programaciones = programacionesService;
+  }
+
+  async generar(body = {}, user = null) {
+    const fecha = texto(body.fecha);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) throw boom.badRequest('Fecha invalida (AAAA-MM-DD).');
+    const vista = body.vista === 'sin_contenedor' ? 'sin_contenedor' : 'contenedores';
+    const movimientos = (Array.isArray(body.movimientos) ? body.movimientos : []).map(Number).filter(Boolean);
+    const productosSello = new Set((Array.isArray(body.productosSello) ? body.productosSello : []).map(texto).filter(Boolean));
+
+    const where = {
+      fecha: { [Op.gte]: fecha, [Op.lt]: siguienteDia(fecha) },
+      [Op.or]: [{ eliminado: false }, { eliminado: null }],
+    };
+    if (movimientos.length) where.movimiento_id = { [Op.in]: movimientos };
+    const conContenedor = { [Op.and]: [{ [Op.ne]: null }, { [Op.ne]: '' }] };
+    if (vista === 'contenedores') where.contenedor = conContenedor;
+    else where[Op.and] = [{ [Op.or]: [{ contenedor: null }, { contenedor: '' }] }];
+
+    const vehiculoWhere = await this.programaciones.getTransportadoraWhere({}, user);
+    const rows = await db.programacion.findAll({
+      where,
+      order: [['id', 'ASC']],
+      include: [
+        { model: db.conductores, as: 'conductor', required: false },
+        {
+          model: db.vehiculo,
+          required: Object.keys(vehiculoWhere || {}).length > 0,
+          ...(Object.keys(vehiculoWhere || {}).length ? { where: vehiculoWhere } : {}),
+          include: [{ model: db.transportadoras, as: 'transportadora' }],
+        },
+        { model: db.tipo_movimiento_vehiculos, as: 'tipoMovimiento', required: false },
+        { model: db.programacion_contenedor, as: 'contenedores_vinculados', required: false, where: { activo: true } },
+        this.programaciones.getProgramacionSerialesInclude(),
+      ],
+    });
+
+    const placasPorProg = await this.placasPorProgramacion(rows);
+
+    if (vista === 'sin_contenedor') {
+      return {
+        vista,
+        fecha,
+        filas: rows.map((p) => this.filaBase({
+          clave: `M${p.id}`,
+          contenedor: '',
+          placas: placasPorProg.get(p.id) || [],
+          movimiento: this.nombreMovimiento(p),
+        })),
+      };
+    }
+
+    // Agrupar movimientos por codigo de contenedor.
+    const porContenedor = new Map();
+    for (const p of rows) {
+      const codigo = texto(p.contenedor).toUpperCase();
+      if (!porContenedor.has(codigo)) porContenedor.set(codigo, []);
+      porContenedor.get(codigo).push(p);
+    }
+
+    // Contenedores vinculados (programacion_contenedores) -> listados habilitados.
+    const idsContenedor = new Set();
+    rows.forEach((p) => (p.contenedores_vinculados || []).forEach((v) => idsContenedor.add(v.id_contenedor)));
+    const listados = idsContenedor.size ? await db.Listado.findAll({
+      where: { id_contenedor: { [Op.in]: [...idsContenedor] }, [Op.or]: [{ habilitado: true }, { habilitado: null }] },
+      include: [
+        { model: db.Contenedor, required: true, where: { [Op.or]: [{ habilitado: true }, { habilitado: null }] } },
+        { model: db.combos, required: false },
+        {
+          model: db.Embarque,
+          required: false,
+          include: [{ model: db.Naviera }, { model: db.Buque }, { model: db.semanas }],
+        },
+      ],
+    }) : [];
+    const listadosPorContenedor = new Map();
+    listados.forEach((l) => {
+      if (!listadosPorContenedor.has(l.id_contenedor)) listadosPorContenedor.set(l.id_contenedor, []);
+      listadosPorContenedor.get(l.id_contenedor).push(l);
+    });
+
+    const filas = [];
+    for (const [codigo, progs] of porContenedor) {
+      const placas = progs.flatMap((p) => placasPorProg.get(p.id) || []);
+      const ids = new Set();
+      progs.forEach((p) => (p.contenedores_vinculados || []).forEach((v) => ids.add(v.id_contenedor)));
+      const lineas = [...ids].flatMap((id) => listadosPorContenedor.get(id) || []);
+      const sellos = this.sellos(progs, productosSello);
+      const movimiento = [...new Set(progs.map((p) => this.nombreMovimiento(p)).filter(Boolean))].join(', ');
+
+      if (!lineas.length) {
+        filas.push(this.filaBase({
+          clave: codigo, contenedor: codigo, placas, sellos, movimiento,
+          nota: ids.size ? 'El contenedor no tiene lineas habilitadas en el Listado.' : 'Sin vinculo con el Listado: presione "Actualizar pendientes".',
+        }));
+        continue;
+      }
+
+      // Una fila por contenedor | naviera | semana, con los pesos sumados.
+      const grupos = new Map();
+      for (const l of lineas) {
+        const emb = l.Embarque;
+        const naviera = texto(emb?.Naviera?.navieras);
+        const semana = texto(emb?.semana?.consecutivo || emb?.semana?.semana);
+        const clave = `${codigo}|${naviera}|${semana}`;
+        if (!grupos.has(clave)) {
+          grupos.set(clave, { naviera, semana, buques: new Set(), bookings: new Set(), fecha: '', neto: 0, bruto: 0, cajas: 0 });
+        }
+        const g = grupos.get(clave);
+        if (emb?.Buque?.buque) g.buques.add(texto(emb.Buque.buque));
+        if (emb?.booking) g.bookings.add(texto(emb.booking));
+        const f = fechaISO(l.fecha);
+        if (f > g.fecha) g.fecha = f;
+        const cajas = Number(l.cajas_unidades) || 0;
+        g.cajas += cajas;
+        g.neto += cajas * (Number(l.combo?.peso_neto) || 0);
+        g.bruto += cajas * (Number(l.combo?.peso_bruto) || 0);
+      }
+      for (const [clave, g] of grupos) {
+        filas.push(this.filaBase({
+          clave,
+          contenedor: codigo,
+          naviera: g.naviera,
+          semana: g.semana,
+          buque: [...g.buques].join(', '),
+          booking: [...g.bookings].join(', '),
+          fecha_embarque: g.fecha,
+          cajas: g.cajas,
+          peso_neto: Math.round(g.neto * 100) / 100,
+          peso_bruto: Math.round(g.bruto * 100) / 100,
+          placas,
+          sellos,
+          movimiento,
+        }));
+      }
+    }
+    filas.sort((a, b) => a.contenedor.localeCompare(b.contenedor) || a.semana.localeCompare(b.semana));
+    return { vista, fecha, filas };
+  }
+
+  nombreMovimiento(p) {
+    return texto(p.tipoMovimiento?.movimiento || p.movimiento);
+  }
+
+  // Seriales del programador de esos movimientos, filtrados por los productos configurados.
+  sellos(progs, productosSello) {
+    const vistos = new Set();
+    const lista = [];
+    for (const p of progs) {
+      for (const rel of p.seriales_programador || []) {
+        if (rel.activo === false) continue;
+        const serial = rel.serial_articulo;
+        if (!serial?.serial || serial.dado_de_baja) continue;
+        if (productosSello.size && !productosSello.has(texto(serial.cons_producto))) continue;
+        if (vistos.has(serial.serial)) continue;
+        vistos.add(serial.serial);
+        lista.push(texto(serial.serial));
+      }
+    }
+    return lista;
+  }
+
+  // Placas de cada movimiento en orden de registro: vehiculo principal y luego los vehiculos de
+  // recogida. La ultima de la lista es la "ultima placa registrada".
+  async placasPorProgramacion(rows) {
+    const vehiculoIds = new Set();
+    const conductorIds = new Set();
+    rows.forEach((p) => parseRecogida(p.vehiculos_recogida).forEach((it) => {
+      if (it?.vehiculo_id) vehiculoIds.add(String(it.vehiculo_id));
+      if (it?.conductor_id) conductorIds.add(String(it.conductor_id));
+    }));
+    const vehiculos = new Map();
+    const conductores = new Map();
+    if (vehiculoIds.size) {
+      (await db.vehiculo.findAll({
+        where: { id: { [Op.in]: [...vehiculoIds] } },
+        include: [{ model: db.transportadoras, as: 'transportadora' }],
+      })).forEach((v) => vehiculos.set(String(v.id), v));
+    }
+    if (conductorIds.size) {
+      (await db.conductores.findAll({ where: { id: { [Op.in]: [...conductorIds] } } }))
+        .forEach((c) => conductores.set(String(c.id), c));
+    }
+
+    const resultado = new Map();
+    for (const p of rows) {
+      const movimiento = this.nombreMovimiento(p);
+      const lista = [];
+      if (p.vehiculo || p.conductor) {
+        lista.push({
+          placa: texto(p.vehiculo?.placa),
+          conductor: texto(p.conductor?.conductor),
+          cedula: texto(p.conductor?.licencia),
+          transportadora: texto(p.vehiculo?.transportadora?.razon_social),
+          movimiento,
+          observacion: 'Vehiculo principal',
+          programacion_id: p.id,
+        });
+      }
+      parseRecogida(p.vehiculos_recogida).forEach((it) => {
+        const v = vehiculos.get(String(it.vehiculo_id));
+        const c = conductores.get(String(it.conductor_id));
+        lista.push({
+          placa: texto(v?.placa),
+          conductor: texto(c?.conductor),
+          cedula: texto(c?.licencia),
+          transportadora: texto(v?.transportadora?.razon_social),
+          movimiento,
+          observacion: texto(it.observacion),
+          programacion_id: p.id,
+        });
+      });
+      resultado.set(p.id, lista);
+    }
+    return resultado;
+  }
+
+  filaBase({ clave, contenedor, naviera = '', semana = '', buque = '', booking = '', fecha_embarque = '', cajas = 0,
+    peso_neto = null, peso_bruto = null, placas = [], sellos = [], movimiento = '', nota = '' }) {
+    const ultima = placas[placas.length - 1] || {};
+    return {
+      clave,
+      contenedor,
+      naviera,
+      semana,
+      buque,
+      booking,
+      fecha_embarque,
+      cajas,
+      peso_neto,
+      peso_bruto,
+      conductor: ultima.conductor || '',
+      cedula: ultima.cedula || '',
+      placa: ultima.placa || '',
+      sellos,
+      carga_refrigerada: true,
+      transportadora: ultima.transportadora || '',
+      movimiento,
+      placas,
+      nota,
+    };
+  }
+}
+
+module.exports = VuceService;
