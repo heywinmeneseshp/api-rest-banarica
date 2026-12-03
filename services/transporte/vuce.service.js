@@ -70,15 +70,73 @@ class VuceService {
     const placasPorProg = await this.placasPorProgramacion(rows);
 
     if (vista === 'sin_contenedor') {
+      // Sin contenedor no hay Listado del contenedor: el booking sale del BL del movimiento y,
+      // con el, el embarque (naviera, buque, semana, SAE, anuncio) y la fecha de llenado mas
+      // reciente de ese booking en el Listado.
+      const bookings = [...new Set(rows.map((p) => texto(p.bl)).filter(Boolean))];
+      const embarques = bookings.length ? await db.Embarque.findAll({
+        where: { booking: { [Op.in]: bookings } },
+        include: [{ model: db.Naviera }, { model: db.Buque }, { model: db.semanas }],
+        order: [['id', 'ASC']],
+      }) : [];
+      const embPorBooking = new Map();
+      embarques.forEach((e) => embPorBooking.set(texto(e.booking), e)); // gana el mas reciente
+      const fechaPorEmbarque = new Map();
+      if (embarques.length) {
+        const ult = await db.Listado.findAll({
+          where: { id_embarque: { [Op.in]: embarques.map((e) => e.id) }, [Op.or]: [{ habilitado: true }, { habilitado: null }] },
+          attributes: ['id_embarque', [db.sequelize.fn('MAX', db.sequelize.col('fecha')), 'ultima']],
+          group: ['id_embarque'],
+          raw: true,
+        });
+        ult.forEach((r) => fechaPorEmbarque.set(r.id_embarque, fechaISO(r.ultima)));
+      }
+      // Peso: productos del viaje en el Programador (cajas x peso del producto).
+      const pvs = await db.productos_viajes.findAll({
+        where: { programacion_id: { [Op.in]: rows.map((p) => String(p.id)) }, [Op.or]: [{ activo: true }, { activo: null }] },
+        raw: true,
+      });
+      const combos = new Map();
+      const idsCombo = [...new Set(pvs.map((x) => x.producto_id).filter(Boolean))];
+      if (idsCombo.length) {
+        (await db.combos.findAll({ where: { id: { [Op.in]: idsCombo } }, attributes: ['id', 'peso_neto', 'peso_bruto'], raw: true }))
+          .forEach((c) => combos.set(String(c.id), c));
+      }
+      const pesoPorProg = new Map();
+      pvs.forEach((x) => {
+        const c = combos.get(String(x.producto_id));
+        const cant = Number(x.cantidad) || 0;
+        const acc = pesoPorProg.get(String(x.programacion_id)) || { cajas: 0, neto: 0, bruto: 0 };
+        acc.cajas += cant;
+        acc.neto += cant * (Number(c?.peso_neto) || 0);
+        acc.bruto += cant * (Number(c?.peso_bruto) || 0);
+        pesoPorProg.set(String(x.programacion_id), acc);
+      });
+
       return {
         vista,
         fecha,
-        filas: rows.map((p) => this.filaBase({
-          clave: `M${p.id}`,
-          contenedor: '',
-          placas: placasPorProg.get(p.id) || [],
-          movimiento: this.nombreMovimiento(p),
-        })),
+        filas: rows.map((p) => {
+          const booking = texto(p.bl);
+          const peso = pesoPorProg.get(String(p.id));
+          const emb = embPorBooking.get(booking);
+          return this.filaBase({
+            clave: `M${p.id}`,
+            contenedor: '',
+            booking,
+            naviera: texto(emb?.Naviera?.navieras),
+            buque: texto(emb?.Buque?.buque),
+            semana: texto(emb?.semana?.consecutivo || p.semana),
+            sae: texto(emb?.sae),
+            anuncio: texto(emb?.anuncio),
+            fecha_embarque: (emb && fechaPorEmbarque.get(emb.id)) || '',
+            cajas: peso?.cajas || 0,
+            peso_neto: peso ? Math.round(peso.neto * 100) / 100 : null,
+            peso_bruto: peso ? Math.round(peso.bruto * 100) / 100 : null,
+            placas: placasPorProg.get(p.id) || [],
+            movimiento: this.nombreMovimiento(p),
+          });
+        }),
       };
     }
 

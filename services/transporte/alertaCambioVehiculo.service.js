@@ -104,7 +104,9 @@ class AlertaCambioVehiculoService {
         </div>`;
       const r = await this.email.send({
         destinatario: para.join(','),
-        asunto: `Cambio de placa/conductor en contenedor ${contenedor} (${fecha})`,
+        asunto: despues.contenedor || antes.contenedor
+          ? `Cambio de placa/conductor en contenedor ${contenedor} (${fecha})`
+          : `Cambio de placa/conductor en movimiento sin contenedor: ${despues.movimiento || ''} (${fecha})`,
         cuerpo: html,
       });
       if (r && r.success === false) console.error('Alerta cambio de vehiculo: no se envio el correo:', r.message);
