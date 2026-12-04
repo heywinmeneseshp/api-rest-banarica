@@ -1587,6 +1587,7 @@ class SeguridadService {
         );
 
         await stockService.addAmounts(item.cons_almacen, item.cons_producto, { cantidad: 1 }, transaction);
+        await this.desvincularDelProgramador([item.id], transaction);
 
         await historialMovimientoService.create(
           {
@@ -1645,14 +1646,32 @@ class SeguridadService {
     }
   }
 
+  // Un serial que vuelve al inventario deja de estar usado en el Programador: se desactiva su
+  // vinculo con la linea (programacion_seriales), para que no siga apareciendo en ella.
+  async desvincularDelProgramador(serialIds = [], transaction = null) {
+    const ids = [...new Set((serialIds || []).filter(Boolean))];
+    if (!ids.length) return 0;
+    const [n] = await db.programacion_serial.update(
+      { activo: false },
+      { where: { serial_articulo_id: { [Op.in]: ids }, activo: true }, ...(transaction ? { transaction } : {}) }
+    );
+    return n;
+  }
+
   async revertirSerialsMasivo(seriales) {
     if (!Array.isArray(seriales) || seriales.length === 0) {
       throw boom.badRequest('Debe indicar al menos un serial');
     }
+    const afectados = await db.serial_de_articulos.findAll({
+      where: { serial: { [Op.in]: seriales }, available: false },
+      attributes: ['id'],
+      raw: true,
+    });
     const [count] = await db.serial_de_articulos.update(
       { available: true, id_contenedor: null, revisado: null },
       { where: { serial: { [Op.in]: seriales }, available: false } }
     );
+    await this.desvincularDelProgramador(afectados.map((x) => x.id));
     return { message: `${count} serial(es) revertido(s) al inventario`, count };
   }
 
@@ -2036,6 +2055,16 @@ class SeguridadService {
         }
       );
 
+      // En el Programador: si hay serial correcto, la linea pasa a tenerlo; si no, se quita el errado.
+      if (replacementSerial) {
+        await db.programacion_serial.update(
+          { serial_articulo_id: replacementSerial.id },
+          { where: { serial_articulo_id: wrongSerial.id, activo: true }, transaction }
+        );
+      } else {
+        await this.desvincularDelProgramador([wrongSerial.id], transaction);
+      }
+
       await stockService.addAmounts(
         wrongSerial.cons_almacen,
         wrongSerial.cons_producto,
@@ -2259,10 +2288,12 @@ class SeguridadService {
     if (Array.isArray(serial_ids) && serial_ids.length > 0) {
       where.id = { [Op.in]: serial_ids };
     }
+    const afectados = await db.serial_de_articulos.findAll({ where, attributes: ['id'], raw: true });
     const [count] = await db.serial_de_articulos.update(
       { available: true },
       { where }
     );
+    await this.desvincularDelProgramador(afectados.map((x) => x.id));
     return { message: 'Seriales revertidos al inventario', count };
   }
 }
