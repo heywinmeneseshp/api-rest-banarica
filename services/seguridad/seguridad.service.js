@@ -1358,7 +1358,7 @@ class SeguridadService {
       for (const item of kitsInventario) {
         const article = item.dataValues;
 
-        await db.serial_de_articulos.update(
+        const [usados] = await db.serial_de_articulos.update(
           {
             available: false,
             fecha_de_uso: formulario.fecha,
@@ -1373,6 +1373,11 @@ class SeguridadService {
             transaction,
           }
         );
+        // Si el serial ya no estaba disponible (p. ej. otra inspeccion lo uso al mismo tiempo o es un
+        // envio duplicado) no se registra: evita inspecciones duplicadas con los mismos seriales.
+        if (!usados) {
+          throw boom.conflict(`El serial ${article.serial} ya fue usado (¿inspección duplicada?). No se registró la inspección.`);
+        }
 
         await stockService.subtractAmounts(article.cons_almacen, article.cons_producto, { cantidad: 1 }, transaction);
 
@@ -1568,7 +1573,49 @@ class SeguridadService {
         transaction
       );
 
-      await Promise.all(seriales.map(async (item) => {
+      // Si una inspeccion duplicada reutilizo seriales de otra inspeccion APROBADA del mismo contenedor
+      // (quedaron a nombre del movimiento duplicado), esos seriales no se revierten: se devuelven a la
+      // inspeccion aprobada a la que le faltan (salidas en su historial vs seriales que conserva).
+      const otrasAprobadas = await db.Inspeccion.findAll({
+        where: {
+          id_contenedor: inspeccion.id_contenedor,
+          habilitado: true,
+          id: { [Op.ne]: inspeccion.id },
+          cons_movimiento: { [Op.and]: [{ [Op.ne]: null }, { [Op.ne]: consMovimiento || '' }] },
+        },
+        order: [['id', 'ASC']],
+        transaction,
+      });
+      const faltantes = [];
+      for (const otra of otrasAprobadas) {
+        const salidas = await db.historial_movimientos.findAll({
+          where: { cons_movimiento: otra.cons_movimiento },
+          attributes: ['cons_producto', [db.sequelize.fn('SUM', db.sequelize.col('cantidad')), 'total']],
+          group: ['cons_producto'],
+          raw: true,
+          transaction,
+        });
+        for (const s of salidas) {
+          const conservados = await db.serial_de_articulos.count({
+            where: { cons_movimiento: otra.cons_movimiento, cons_producto: s.cons_producto, available: false },
+            transaction,
+          });
+          const n = Number(s.total || 0) - conservados;
+          if (n > 0) faltantes.push({ inspeccion: otra, cons_producto: s.cons_producto, n });
+        }
+      }
+      const aRevertir = [];
+      for (const item of seriales) {
+        const f = faltantes.find((x) => x.cons_producto === item.cons_producto && x.n > 0);
+        if (!f) { aRevertir.push(item); continue; }
+        f.n -= 1;
+        await db.serial_de_articulos.update(
+          { cons_movimiento: f.inspeccion.cons_movimiento, fecha_de_uso: f.inspeccion.fecha_inspeccion },
+          { where: { id: item.id }, transaction }
+        );
+      }
+
+      for (const item of aRevertir) {
         await db.serial_de_articulos.update(
           {
             available: true,
@@ -1603,7 +1650,7 @@ class SeguridadService {
           },
           transaction
         );
-      }));
+      }
 
       if (consMovimiento) {
         await db.movimientos.update(
