@@ -23,7 +23,21 @@ class AlertaCambioVehiculoService {
     this.email = new EmailService();
   }
 
-  async destinatarios() {
+  // Transportadoras de la linea: las de los vehiculos de antes y de despues (principal y otras placas).
+  async transportadorasDeLinea(antes, despues) {
+    const ids = new Set();
+    [antes, despues].forEach((x) => {
+      if (x?.vehiculo_id) ids.add(String(x.vehiculo_id));
+      parse(x?.vehiculos_recogida).forEach((r) => { if (r?.vehiculo_id) ids.add(String(r.vehiculo_id)); });
+    });
+    if (!ids.size) return [];
+    const vehiculos = await db.vehiculo.findAll({ where: { id: { [Op.in]: [...ids] } }, attributes: ['transportadoraId'], raw: true });
+    return [...new Set(vehiculos.map((v) => Number(v.transportadoraId)).filter(Boolean))];
+  }
+
+  // Usuarios configurados en VUCE. Si el usuario tiene transportadoras asignadas, solo recibe las alertas de
+  // esas transportadoras; si no tiene ninguna, recibe todas.
+  async destinatarios(transportadorasLinea = []) {
     const conf = await db.configuracion.findOne({ where: { modulo: MODULO } });
     let usernames = [];
     try {
@@ -35,9 +49,26 @@ class AlertaCambioVehiculoService {
     if (!usernames.length) return [];
     const usuarios = await db.usuarios.findAll({
       where: { username: { [Op.in]: usernames }, [Op.or]: [{ isBlock: false }, { isBlock: null }] },
-      attributes: ['email'],
+      attributes: ['username', 'email'],
     });
-    return [...new Set(usuarios.map((u) => String(u.email || '').trim()).filter((e) => e.includes('@')))];
+    const asignaciones = await db.transportadoras_por_usuario.findAll({
+      where: { username: { [Op.in]: usuarios.map((u) => u.username) }, habilitado: true },
+      attributes: ['username', 'id_transportadora'],
+      raw: true,
+    });
+    const porUsuario = new Map();
+    asignaciones.forEach((a) => {
+      if (!porUsuario.has(a.username)) porUsuario.set(a.username, new Set());
+      porUsuario.get(a.username).add(Number(a.id_transportadora));
+    });
+    const linea = (transportadorasLinea || []).map(Number);
+    return [...new Set(usuarios
+      .filter((u) => {
+        const propias = porUsuario.get(u.username);
+        return !propias || !propias.size || linea.some((t) => propias.has(t));
+      })
+      .map((u) => String(u.email || '').trim())
+      .filter((e) => e.includes('@')))];
   }
 
   // Compara antes/despues y devuelve la lista de cambios relevantes (vacia si no hay).
@@ -80,7 +111,7 @@ class AlertaCambioVehiculoService {
       if (String(antes?.estado_listado || '') !== 'actualizado') return;
       const cambios = await this.detectarCambios(antes, despues);
       if (!cambios.length) return;
-      const para = await this.destinatarios();
+      const para = await this.destinatarios(await this.transportadorasDeLinea(antes, despues));
       if (!para.length) return;
 
       const contenedor = despues.contenedor || antes.contenedor || 'Sin contenedor';
