@@ -551,6 +551,24 @@ class ProgramacionService {
       throw boom.notFound('El item no existe');
     }
 
+    // No se elimina una linea con seriales asignados: primero hay que revertir el uso del serial
+    // (la reversion desactiva el vinculo en programacion_serial).
+    const vinculos = await db.programacion_serial.findAll({
+      where: { programacion_id: id, activo: true },
+      attributes: ['serial_articulo_id'],
+      raw: true,
+    });
+    if (vinculos.length) {
+      const seriales = await db.serial_de_articulos.findAll({
+        where: { id: { [Op.in]: vinculos.map((v) => v.serial_articulo_id) } },
+        attributes: ['serial'],
+        raw: true,
+      });
+      const lista = seriales.map((s) => s.serial).filter(Boolean);
+      const texto = lista.slice(0, 5).join(', ') + (lista.length > 5 ? ` y ${lista.length - 5} más` : '');
+      throw boom.conflict(`Esta línea tiene seriales asignados${texto ? ` (${texto})` : ''}. Para eliminarla, primero revierta el uso de esos seriales.`);
+    }
+
     await this.registrarHistorial({
       programacion_id: id,
       accion: 'eliminado',
