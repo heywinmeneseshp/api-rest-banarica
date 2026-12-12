@@ -78,6 +78,7 @@ class RechazoService {
           ],
         },
         { model: db.combos },
+        { model: db.MotivoDeRechazo },
       ],
     });
 
@@ -90,9 +91,14 @@ class RechazoService {
         // _resolverListadoDescuento). Su `fecha` es cuándo se llenó el
         // contenedor con esa fruta, es decir la fecha real de cosecha.
         const codProductor = r.cod_productor_descuento || r.cod_productor;
-        const listado = r.Contenedor?.Listados?.find(
-          (l) => l.id_producto === r.id_producto && l.almacen?.consecutivo === codProductor,
-        );
+        const listados = r.Contenedor?.Listados || [];
+        // Si no está el listado exacto (producto + productor), se usa el del mismo productor y, si no, cualquiera del
+        // contenedor: todos son del mismo llenado, así Corbana no recibe la fecha vacía.
+        const listado = listados.find((l) => l.id_producto === r.id_producto && l.almacen?.consecutivo === codProductor)
+          || listados.find((l) => l.almacen?.consecutivo === codProductor)
+          || listados.find((l) => l.fecha);
+        // Motivo: el nombre del motivo de rechazo (ej. MANEJO FINCA, ICA) y, si hay, las observaciones.
+        const motivo = [r.MotivoDeRechazo?.motivo_rechazo, r.observaciones].filter((x) => x && String(x).trim()).join(' · ');
 
         return {
           fechaRechazo: r.fecha_rechazo,
@@ -100,7 +106,7 @@ class RechazoService {
           fincaCodigo: r.cod_productor,
           productoNombre: r.combo?.nombre || '',
           cajas: r.cantidad,
-          motivo: r.observaciones || undefined,
+          motivo: motivo || undefined,
         };
       });
 
