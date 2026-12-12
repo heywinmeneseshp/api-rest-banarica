@@ -49,6 +49,18 @@ router.get('/', async (req, res, next) => {
  *     responses:
  *       200: { description: OK }
  */
+// Rechazos activos de una semana en el formato de Corbana (solo consulta, no cambia nada). Corbana los pide al
+// sincronizar con el header `api`; ej. GET /rechazo/corbana?semana=S49-2026
+router.get('/corbana', checkApiKeyOrJwt, async (req, res, next) => {
+  try {
+    const { semana } = req.query;
+    if (!semana) return res.status(400).json({ message: 'Debes indicar la semana (ej. S49-2026)' });
+    res.json({ semana, rechazos: await service.rechazosParaCorbana(semana) });
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.post('/paginar', async (req, res, next) => {
   try {
     const { offset, limit } = req.query;

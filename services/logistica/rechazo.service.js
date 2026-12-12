@@ -59,7 +59,19 @@ class RechazoService {
   // rechazoCorteService.syncSemanaWebhook en api-rest-corbana).
   async _avisarCorbanaRechazos(semanaConsecutivo) {
     if (!semanaConsecutivo || !env.corbanaApiUrl || !env.corbanaApiKey) return;
+    const filas = await this.rechazosParaCorbana(semanaConsecutivo);
+    const response = await fetch(`${env.corbanaApiUrl.replace(/\/$/, '')}/api/v1/rechazos-corte/webhook-sync-banarica`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', api: env.corbanaApiKey },
+      body: JSON.stringify({ semana: semanaConsecutivo, rechazos: filas }),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  }
 
+  // Rechazos ACTIVOS de una semana con el formato que espera Corbana. Lo usa el aviso a Corbana y la consulta
+  // GET /rechazo/corbana (Corbana los pide directo al sincronizar, sirve también para instalaciones locales).
+  async rechazosParaCorbana(semanaConsecutivo) {
     const rechazos = await db.Rechazo.findAll({
       where: { eliminado: false },
       include: [
@@ -110,13 +122,7 @@ class RechazoService {
         };
       });
 
-    const response = await fetch(`${env.corbanaApiUrl.replace(/\/$/, '')}/api/v1/rechazos-corte/webhook-sync-banarica`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', api: env.corbanaApiKey },
-      body: JSON.stringify({ semana: semanaConsecutivo, rechazos: filas }),
-      signal: AbortSignal.timeout(20000),
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return filas;
   }
 
   // Reenvía a Corbana los rechazos de una semana puntual, sin que haya
