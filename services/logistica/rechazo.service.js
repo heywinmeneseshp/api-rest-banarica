@@ -92,10 +92,10 @@ class RechazoService {
         // contenedor con esa fruta, es decir la fecha real de cosecha.
         const codProductor = r.cod_productor_descuento || r.cod_productor;
         const listados = r.Contenedor?.Listados || [];
-        // Si no está el listado exacto (producto + productor), se usa el del mismo productor y, si no, cualquiera del
-        // contenedor: todos son del mismo llenado, así Corbana no recibe la fecha vacía.
+        // Fecha de llenado igual a la que muestra la pantalla/Excel de Rechazos (listado del mismo contenedor y producto);
+        // se prefiere el del mismo productor y, si no hay del producto, cualquier listado del contenedor.
         const listado = listados.find((l) => l.id_producto === r.id_producto && l.almacen?.consecutivo === codProductor)
-          || listados.find((l) => l.almacen?.consecutivo === codProductor)
+          || listados.find((l) => l.id_producto === r.id_producto)
           || listados.find((l) => l.fecha);
         // Motivo: el nombre del motivo de rechazo (ej. MANEJO FINCA, ICA) y, si hay, las observaciones.
         const motivo = [r.MotivoDeRechazo?.motivo_rechazo, r.observaciones].filter((x) => x && String(x).trim()).join(' · ');
