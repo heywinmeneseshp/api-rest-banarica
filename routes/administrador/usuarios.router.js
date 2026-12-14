@@ -12,6 +12,8 @@ const {
 } = require('../../schema/usuario.schema');
 
 const passport = require("passport");
+const boom = require('@hapi/boom');
+const db = require('../../models');
 const { checkSuperAdminRole } = require('../../middlewares/auth.handler');
 
 const router = express.Router();
@@ -27,6 +29,56 @@ const service = new UsuariosService();
  *     responses:
  *       200: { description: OK }
  */
+// ── Firma del usuario (imagen) ──
+// Se guarda como data URL (PNG/JPEG) en la tabla usuario_firmas. Cada usuario solo maneja la suya.
+const FIRMA_MAX = 2 * 1024 * 1024;
+const FIRMA_REGEX = /^data:image\/(png|jpeg|jpg);base64,[A-Za-z0-9+/=]+$/;
+
+router.get("/firma/mia", passport.authenticate('jwt', { session: false }), async (req, res, next) => {
+  try {
+    const [fila] = await db.sequelize.query('SELECT firma FROM usuario_firmas WHERE username = :u',
+      { replacements: { u: req.user.username }, type: db.Sequelize.QueryTypes.SELECT });
+    res.json({ firma: fila?.firma || null });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.put("/firma/mia", passport.authenticate('jwt', { session: false }), async (req, res, next) => {
+  try {
+    const firma = req.body?.firma;
+    if (firma === null || firma === '') {
+      await db.sequelize.query('DELETE FROM usuario_firmas WHERE username = :u', { replacements: { u: req.user.username } });
+      return res.json({ firma: null });
+    }
+    if (typeof firma !== 'string' || !FIRMA_REGEX.test(firma)) throw boom.badRequest('La firma debe ser una imagen PNG o JPG.');
+    if (firma.length > FIRMA_MAX) throw boom.badRequest('La imagen de la firma es muy grande (máximo 1,5 MB).');
+    await db.sequelize.query(
+      `INSERT INTO usuario_firmas (username, firma, createdAt, updatedAt) VALUES (:u, :f, NOW(), NOW())
+       ON DUPLICATE KEY UPDATE firma = VALUES(firma), updatedAt = NOW()`,
+      { replacements: { u: req.user.username, f: firma } }
+    );
+    res.json({ firma });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Usuarios que tienen firma cargada (para elegir el firmante de un formato).
+router.get("/firma/usuarios", passport.authenticate('jwt', { session: false }), async (req, res, next) => {
+  try {
+    const filas = await db.sequelize.query(
+      `SELECT u.username, u.nombre, u.apellido FROM usuario_firmas f
+         JOIN ${db.usuarios.getTableName()} u ON u.username = f.username
+        ORDER BY u.nombre, u.apellido`,
+      { type: db.Sequelize.QueryTypes.SELECT }
+    );
+    res.json(filas);
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.get("/",
   passport.authenticate('jwt', { session: false }),
   checkSuperAdminRole,

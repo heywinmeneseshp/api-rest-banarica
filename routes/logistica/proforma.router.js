@@ -16,8 +16,29 @@ router.get('/', passport.authenticate('jwt', { session: false }), async (req, re
     // Cajas, FOB y pesos salen de la Programacion de Corte (cajas x precio/pesos del combo de cada
     // linea). Contenedores = cajas / cajas por contenedor del combo, donde un contenedor lleva
     // (palets_por_contenedor - 1) palets completos + 1 mini palet (Tucan 17 kg: 20x55 + 44 = 1144).
+    // Cada embarque se separa en Finca y Puerto segun el proceso de empaque del corte. Que procesos son
+    // Puerto se configura en el modulo "Proforma" (detalles.procesosPuerto); por defecto solo "Puerto".
+    // Los demas son Finca.
+    const conf = await db.configuracion.findOne({ where: { modulo: 'Proforma' } });
+    let procesosPuerto = ['Puerto'];
+    let firmanteUsername = null;
+    try {
+      const d = typeof conf?.detalles === 'string' ? JSON.parse(conf.detalles) : (conf?.detalles || {});
+      firmanteUsername = d.firmante || null;
+      if (Array.isArray(d.procesosPuerto)) procesosPuerto = d.procesosPuerto.map((x) => String(x).trim()).filter(Boolean);
+    } catch {
+      // configuracion invalida: se usa la de por defecto
+    }
+    const LUGAR = procesosPuerto.length
+      ? `(CASE WHEN TRIM(pc.proceso_empaque) IN (${procesosPuerto.map((x) => db.sequelize.escape(x)).join(', ')}) THEN 'Puerto' ELSE 'Finca' END)`
+      : "'Finca'";
+    // Procesos de empaque existentes (para la configuracion).
+    const procesos = (await db.sequelize.query(
+      `SELECT DISTINCT TRIM(proceso_empaque) p FROM ${T('programacionCorte')} WHERE proceso_empaque IS NOT NULL AND TRIM(proceso_empaque) <> '' ORDER BY p`,
+      { type: db.Sequelize.QueryTypes.SELECT }
+    )).map((r) => r.p);
     const filas = await db.sequelize.query(
-      `SELECT e.id, s.semana, e.booking, e.bl, e.viaje, e.sae, e.anuncio,
+      `SELECT e.id, s.semana, ${LUGAR} lugar, e.booking, e.bl, e.viaje, e.sae, e.anuncio,
               c.cod cliente_cod, c.razon_social cliente, c.nit cliente_nit, c.domicilio cliente_direccion,
               c.telefono cliente_telefono, c.pais cliente_pais, n.navieras naviera, n.cod naviera_cod,
               d.cod destino_cod, d.destino, b.buque motonave,
@@ -38,8 +59,8 @@ router.get('/', passport.authenticate('jwt', { session: false }), async (req, re
         WHERE s.consecutivo = :semana
         GROUP BY e.id, s.semana, e.booking, e.bl, e.viaje, e.sae, e.anuncio, c.cod, c.razon_social,
                  c.nit, c.domicilio, c.telefono, c.pais,
-                 n.navieras, n.cod, d.cod, d.destino, b.buque
-        ORDER BY c.cod, n.navieras, d.cod, e.booking`,
+                 n.navieras, n.cod, d.cod, d.destino, b.buque, ${LUGAR}
+        ORDER BY c.cod, n.navieras, d.cod, e.booking, lugar`,
       { replacements: { semana }, type: db.Sequelize.QueryTypes.SELECT }
     );
     // Combos con cajas en la Programacion de Corte de la semana que no tienen precio FOB (precio de venta).
@@ -55,12 +76,27 @@ router.get('/', passport.authenticate('jwt', { session: false }), async (req, re
       { replacements: { semana }, type: db.Sequelize.QueryTypes.SELECT }
     );
     const r2 = (v) => Math.round(Number(v || 0) * 100) / 100;
+    // Firmante de la factura proforma (configurable): nombre y firma del usuario elegido.
+    let firmante = null;
+    if (firmanteUsername) {
+      const [u] = await db.sequelize.query(
+        `SELECT u.username, u.nombre, u.apellido, f.firma FROM ${T('usuarios')} u
+           LEFT JOIN usuario_firmas f ON f.username = u.username
+          WHERE u.username = :u`,
+        { replacements: { u: firmanteUsername }, type: db.Sequelize.QueryTypes.SELECT }
+      );
+      if (u) firmante = { username: u.username, nombre: [u.nombre, u.apellido].filter(Boolean).join(' ').trim(), firma: u.firma || null };
+    }
     res.json({
       semana,
+      firmante,
+      procesos,
+      procesosPuerto,
       sinPrecio: sinPrecio.map((c) => ({ id: c.id, consecutivo: c.consecutivo, nombre: c.nombre, cajas: Number(c.cajas || 0) })),
       filas: filas.map((f, i) => ({
         n: i + 1,
         semana: semana, // consecutivo de la semana (Sxx-yyyy)
+        lugar: f.lugar,
         embarque: [f.cliente_cod, String(f.naviera || '').split(' ')[0], f.destino_cod].filter(Boolean).join('  '),
         cliente: f.cliente,
         cliente_cod: f.cliente_cod || '',
