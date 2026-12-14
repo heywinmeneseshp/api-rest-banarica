@@ -14,10 +14,10 @@ router.get('/', passport.authenticate('jwt', { session: false }), async (req, re
       `SELECT s.semana, s.consecutivo, MIN(s.fecha_inicio) fecha_inicio, MAX(s.fecha_fin) fecha_fin,
               SUM(l.cajas_unidades) cajas, COUNT(DISTINCT l.id_contenedor) contenedores,
               COUNT(DISTINCT CASE WHEN a.consecutivo = 'PORT' THEN l.id_contenedor END) contenedores_puerto
-         FROM Listados l
-         JOIN Embarques e ON e.id = l.id_embarque
-         LEFT JOIN almacenes a ON a.id = l.id_lugar_de_llenado
-         JOIN semanas s ON s.id = e.id_semana
+         FROM ${db.Listado.getTableName()} l
+         JOIN ${db.Embarque.getTableName()} e ON e.id = l.id_embarque
+         LEFT JOIN ${db.almacenes.getTableName()} a ON a.id = l.id_lugar_de_llenado
+         JOIN ${db.semanas.getTableName()} s ON s.id = e.id_semana
         WHERE s.anho = :anho AND l.habilitado = 1
         GROUP BY s.semana, s.consecutivo
         ORDER BY CAST(s.semana AS UNSIGNED)`,
@@ -53,9 +53,9 @@ router.get('/', passport.authenticate('jwt', { session: false }), async (req, re
     const desglose = async (join, nombre) => {
       const rows = await db.sequelize.query(
         `SELECT ${nombre} nombre, SUM(l.cajas_unidades) cajas, COUNT(DISTINCT l.id_contenedor) contenedores
-           FROM Listados l
-           JOIN Embarques e ON e.id = l.id_embarque
-           JOIN semanas s ON s.id = e.id_semana
+           FROM ${db.Listado.getTableName()} l
+           JOIN ${db.Embarque.getTableName()} e ON e.id = l.id_embarque
+           JOIN ${db.semanas.getTableName()} s ON s.id = e.id_semana
            ${join}
           WHERE s.anho = :anho AND l.habilitado = 1
           GROUP BY ${nombre}
@@ -71,9 +71,9 @@ router.get('/', passport.authenticate('jwt', { session: false }), async (req, re
       }));
     };
     const [porCliente, porDestino, porNaviera] = await Promise.all([
-      desglose('LEFT JOIN clientes c ON c.id = e.id_cliente', 'c.razon_social'),
-      desglose('LEFT JOIN destinos d ON d.id = e.id_destino', 'd.destino'),
-      desglose('LEFT JOIN navieras n ON n.id = e.id_naviera', 'n.navieras'),
+      desglose(`LEFT JOIN ${db.clientes.getTableName()} c ON c.id = e.id_cliente`, 'c.razon_social'),
+      desglose(`LEFT JOIN ${db.Destino.getTableName()} d ON d.id = e.id_destino`, 'd.destino'),
+      desglose(`LEFT JOIN ${db.Naviera.getTableName()} n ON n.id = e.id_naviera`, 'n.navieras'),
     ]);
     res.json({
       anho,
