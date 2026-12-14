@@ -460,13 +460,14 @@ class EmbarqueService {
     };
 
     const { rows: result, count: total } = await db.Embarque.findAndCountAll({
-      where: {
-        booking: { [Op.like]: `%${booking || ''}%` },
-        viaje: { [Op.like]: `%${viaje || ''}%` },
-        bl: { [Op.like]: `%${bl || ''}%` },
-        anuncio: { [Op.like]: `%${anuncio || ''}%` },
-        sae: { [Op.like]: `%${sae || ''}%` }
-      },
+      // Solo se filtra por los campos escritos: un LIKE '%%' sobre un campo NULL (p. ej. embarques
+      // cargados sin SAE ni anuncio) los dejaba por fuera de la tabla.
+      where: Object.fromEntries(
+        Object.entries({ booking, viaje, bl, anuncio, sae })
+          .map(([k, v]) => [k, String(v || '').trim()])
+          .filter(([, v]) => v)
+          .map(([k, v]) => [k, { [Op.like]: `%${v}%` }])
+      ),
       limit: parseInt(limit),
       offset: parsedOffset,
       order: [['id', 'DESC']],
