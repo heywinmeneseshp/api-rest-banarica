@@ -42,6 +42,9 @@ module.exports = (sequelize, DataTypes) => {
     viaje: DataTypes.STRING,
     anuncio: DataTypes.STRING,
     sae: DataTypes.STRING,
+    // SAE / anuncio que tenia el embarque antes de pasar a Gestion Documental (solo lectura).
+    sae_original: DataTypes.STRING,
+    anuncio_original: DataTypes.STRING,
     id_buque: DataTypes.INTEGER,
     booking: DataTypes.STRING,
     bl: {

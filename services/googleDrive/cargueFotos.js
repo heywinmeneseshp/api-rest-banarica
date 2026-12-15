@@ -281,7 +281,34 @@ async function eliminarFotoDeDrive(fileId) {
     }
 }
 
+// Sube un archivo (soporte) a una subcarpeta (se crea si no existe) dentro de la carpeta indicada.
+async function subirArchivoASubcarpeta({ buffer, mimetype, nombre, carpetaPadreId, subcarpeta }) {
+    if (!carpetaPadreId) throw new Error('No hay carpeta de Drive configurada para los soportes.');
+    try {
+        const nombreSub = String(subcarpeta || 'Soportes').replace(/'/g, '');
+        let subId = await obtenerCarpetaPorNombre(nombreSub, carpetaPadreId);
+        if (!subId) {
+            const nueva = await drive.files.create({
+                resource: { name: nombreSub, mimeType: 'application/vnd.google-apps.folder', parents: [carpetaPadreId] },
+                fields: 'id',
+                supportsAllDrives: true,
+            });
+            subId = nueva.data.id;
+        }
+        const archivo = await drive.files.create({
+            resource: { name: nombre, parents: [subId] },
+            media: { mimeType: mimetype || 'application/octet-stream', body: Readable.from(buffer) },
+            fields: 'id, webViewLink',
+            supportsAllDrives: true,
+        });
+        return { id: archivo.data.id, url: archivo.data.webViewLink, carpetaUrl: `https://drive.google.com/drive/folders/${subId}` };
+    } catch (error) {
+        throw normalizarErrorGoogleDrive(error);
+    }
+}
+
 module.exports = {
+    subirArchivoASubcarpeta,
     cargarEvidenciaLogistica,
     obtenerCarpetaPorNombre,
     listarFotosDeCarpeta,

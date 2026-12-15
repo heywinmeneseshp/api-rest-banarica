@@ -76,8 +76,9 @@ class EmbarqueService {
           ...item,
           id_semana: semanasSet.get(item.id_semana),
           viaje: item.viaje || "N/A",
-          anuncio: item.anuncio || "N/A",
-          sae: item.sae || "N/A"
+          // SAE y anuncio ya no se cargan desde embarques: se escriben por linea en Gestion Documental.
+          anuncio: null,
+          sae: null,
         });
       }
 
@@ -337,7 +338,8 @@ class EmbarqueService {
         idSemana.set(c, nueva.id);
       }
 
-      const camposTexto = ['booking', 'viaje', 'sae', 'anuncio', 'observaciones'];
+      // Sin 'sae' ni 'anuncio': ahora se escriben por linea en Gestion Documental.
+      const camposTexto = ['booking', 'viaje', 'observaciones'];
       const camposNumero = ['id_cliente', 'id_destino', 'id_naviera', 'id_buque'];
       const armar = (fila, semana) => {
         const cambios = {};
@@ -423,6 +425,9 @@ class EmbarqueService {
     if (!embarque) {
       throw boom.notFound('El embarque no existe');
     }
+    // SAE y anuncio se editan por linea en Gestion Documental (se sincronizan desde alla).
+    const { sae, anuncio, sae_original, anuncio_original, ...resto } = changes || {}; // eslint-disable-line no-unused-vars
+    changes = resto;
     await db.Embarque.update(changes, { where: { id } });
     return { message: 'El embarque fue actualizado', id, changes };
   }
@@ -462,12 +467,18 @@ class EmbarqueService {
     const { rows: result, count: total } = await db.Embarque.findAndCountAll({
       // Solo se filtra por los campos escritos: un LIKE '%%' sobre un campo NULL (p. ej. embarques
       // cargados sin SAE ni anuncio) los dejaba por fuera de la tabla.
-      where: Object.fromEntries(
-        Object.entries({ booking, viaje, bl, anuncio, sae })
-          .map(([k, v]) => [k, String(v || '').trim()])
-          .filter(([, v]) => v)
-          .map(([k, v]) => [k, { [Op.like]: `%${v}%` }])
-      ),
+      where: {
+        ...Object.fromEntries(
+          Object.entries({ booking, viaje, bl })
+            .map(([k, v]) => [k, String(v || '').trim()])
+            .filter(([, v]) => v)
+            .map(([k, v]) => [k, { [Op.like]: `%${v}%` }])
+        ),
+        // SAE y anuncio: se buscan en el valor del embarque (sincronizado desde Gestion Documental,
+        // o el viejo si la linea no tiene) y en el viejo guardado.
+        ...(String(sae || '').trim() ? { [Op.and]: [{ [Op.or]: [{ sae: { [Op.like]: `%${String(sae).trim()}%` } }, { sae_original: { [Op.like]: `%${String(sae).trim()}%` } }] }] } : {}),
+        ...(String(anuncio || '').trim() ? { [Op.or]: [{ anuncio: { [Op.like]: `%${String(anuncio).trim()}%` } }, { anuncio_original: { [Op.like]: `%${String(anuncio).trim()}%` } }] } : {}),
+      },
       limit: parseInt(limit),
       offset: parsedOffset,
       order: [['id', 'DESC']],
@@ -480,7 +491,25 @@ class EmbarqueService {
       ],
       distinct: true // Asegura que el conteo sea correcto y no se dupliquen los registros.
     });
-    return { data: result, total };
+    // SAE de Gestion Documental: las de las lineas (Finca/Puerto) de cada embarque.
+    const ids = result.map((e) => e.id);
+    const saesGd = {};
+    const anunciosGd = {};
+    if (ids.length) {
+      const lineas = await db.sequelize.query(
+        "SELECT fila_clave, sae, anuncio FROM gd_lineas WHERE SUBSTRING_INDEX(fila_clave, '|', 1) IN (:ids)",
+        { replacements: { ids: ids.map(String) }, type: db.Sequelize.QueryTypes.SELECT }
+      );
+      lineas.forEach((l) => {
+        const [id, lugar] = l.fila_clave.split('|');
+        String(l.sae || '').split(',').map((s) => s.trim()).filter(Boolean)
+          .forEach((s) => (saesGd[id] = saesGd[id] || []).push({ sae: s, lugar }));
+        String(l.anuncio || '').split(',').map((s) => s.trim()).filter(Boolean)
+          .forEach((s) => (anunciosGd[id] = anunciosGd[id] || []).push({ anuncio: s, lugar }));
+      });
+    }
+    const data = result.map((e) => ({ ...e.toJSON(), saes_gd: saesGd[e.id] || [], anuncios_gd: anunciosGd[e.id] || [] }));
+    return { data, total };
   }
 
   async exportExcel(offset, limit, body = {}) {
