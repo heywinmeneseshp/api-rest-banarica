@@ -46,21 +46,47 @@ router.get("/firma/mia", passport.authenticate('jwt', { session: false }), async
   }
 });
 
+// Guarda (o quita con null) la firma de un usuario. Valida que sea PNG/JPG y su tamaño.
+async function guardarFirma(username, firma) {
+  if (firma === null || firma === '') {
+    await db.sequelize.query('DELETE FROM usuario_firmas WHERE username = :u', { replacements: { u: username } });
+    return null;
+  }
+  if (typeof firma !== 'string' || !FIRMA_REGEX.test(firma)) throw boom.badRequest('La firma debe ser una imagen PNG o JPG.');
+  if (firma.length > FIRMA_MAX) throw boom.badRequest('La imagen de la firma es muy grande (máximo 1,5 MB).');
+  await db.sequelize.query(
+    `INSERT INTO usuario_firmas (username, firma, createdAt, updatedAt) VALUES (:u, :f, NOW(), NOW())
+     ON DUPLICATE KEY UPDATE firma = VALUES(firma), updatedAt = NOW()`,
+    { replacements: { u: username, f: firma } }
+  );
+  return firma;
+}
+
 router.put("/firma/mia", passport.authenticate('jwt', { session: false }), async (req, res, next) => {
   try {
-    const firma = req.body?.firma;
-    if (firma === null || firma === '') {
-      await db.sequelize.query('DELETE FROM usuario_firmas WHERE username = :u', { replacements: { u: req.user.username } });
-      return res.json({ firma: null });
-    }
-    if (typeof firma !== 'string' || !FIRMA_REGEX.test(firma)) throw boom.badRequest('La firma debe ser una imagen PNG o JPG.');
-    if (firma.length > FIRMA_MAX) throw boom.badRequest('La imagen de la firma es muy grande (máximo 1,5 MB).');
-    await db.sequelize.query(
-      `INSERT INTO usuario_firmas (username, firma, createdAt, updatedAt) VALUES (:u, :f, NOW(), NOW())
-       ON DUPLICATE KEY UPDATE firma = VALUES(firma), updatedAt = NOW()`,
-      { replacements: { u: req.user.username, f: firma } }
-    );
-    res.json({ firma });
+    res.json({ firma: await guardarFirma(req.user.username, req.body?.firma) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// El super administrador puede ver y cargar la firma de cualquier usuario (desde Usuarios > Editar).
+router.get("/firma/de/:username", passport.authenticate('jwt', { session: false }), checkSuperAdminRole, async (req, res, next) => {
+  try {
+    const [fila] = await db.sequelize.query('SELECT firma FROM usuario_firmas WHERE username = :u',
+      { replacements: { u: req.params.username }, type: db.sequelize.QueryTypes.SELECT });
+    res.json({ firma: fila?.firma || null });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.put("/firma/de/:username", passport.authenticate('jwt', { session: false }), checkSuperAdminRole, async (req, res, next) => {
+  try {
+    const [existe] = await db.sequelize.query(`SELECT username FROM ${db.usuarios.getTableName()} WHERE username = :u`,
+      { replacements: { u: req.params.username }, type: db.sequelize.QueryTypes.SELECT });
+    if (!existe) throw boom.notFound('El usuario no existe');
+    res.json({ firma: await guardarFirma(req.params.username, req.body?.firma) });
   } catch (error) {
     next(error);
   }

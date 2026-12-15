@@ -22,7 +22,9 @@ const crearUsuario = Joi.object({
   password: password.required(),
   tel: tel.required(),
   id_rol: id_rol.required(),
-  isBlock: isBlock.required()
+  isBlock: isBlock.required(),
+  cargo: Joi.string().allow('', null).max(255),
+  cedula: Joi.string().allow('', null).max(30)
 });
 
 const actualizarUsuario = Joi.object({

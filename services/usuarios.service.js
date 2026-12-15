@@ -222,7 +222,16 @@ class UsuariosService {
 
     const { count, rows: data } = await db.usuarios.findAndCountAll({
       where: {
-        username: { [Op.like]: `%${username}%` },
+        // Busca por usuario, nombre, apellido o nombre completo.
+        [Op.or]: [
+          { username: { [Op.like]: `%${username || ''}%` } },
+          { nombre: { [Op.like]: `%${username || ''}%` } },
+          { apellido: { [Op.like]: `%${username || ''}%` } },
+          db.sequelize.where(
+            db.sequelize.fn('CONCAT_WS', ' ', db.sequelize.col('nombre'), db.sequelize.col('apellido')),
+            { [Op.like]: `%${username || ''}%` }
+          ),
+        ],
         id_rol: { [Op.in]: [ROLES.SUPER_ADMIN, ROLES.OPERADOR, 'Administrador', 'Seguridad', 'Super seguridad'] }
       },
        order: [['id', 'DESC']],
