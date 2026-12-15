@@ -53,7 +53,8 @@ module.exports = (sequelize, DataTypes) => {
     // registro. habilitado se conserva tal cual estaba (aprobado o no) para
     // que restaurar sepa si debe volver a descontar el inventario.
     eliminado: DataTypes.BOOLEAN,
-    fecha_rechazo: DataTypes.DATE
+    fecha_rechazo: DataTypes.DATE,
+    origen: DataTypes.STRING
   }, {
     sequelize,
     modelName: 'Rechazo',

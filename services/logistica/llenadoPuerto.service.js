@@ -198,7 +198,11 @@ class LlenadoPuertoService {
     if (!semana) throw boom.badRequest('Falta la semana.');
     if (!booking) throw boom.badRequest('Falta el Booking.');
     if (!codigo) throw boom.badRequest('Falta el contenedor.');
-    if (productos.length === 0 && rechazos.length === 0) throw boom.badRequest('Agrega al menos una caja recibida o un rechazo.');
+    // Complemento: rechazos y/o seriales a un contenedor ya llenado (sin tocar sus cajas).
+    const complemento = Boolean(body.complemento);
+    if (complemento && productos.length) throw boom.badRequest('El complemento no recibe cajas.');
+    if (complemento && rechazos.length === 0 && seriales.length === 0) throw boom.badRequest('Agrega al menos un rechazo o un serial.');
+    if (!complemento && productos.length === 0 && rechazos.length === 0) throw boom.badRequest('Agrega al menos una caja recibida o un rechazo.');
     productos.forEach((p, i) => {
       if (!p.productor || !p.producto || !(Number(p.cajas) > 0)) throw boom.badRequest(`Caja recibida ${i + 1}: falta productor, producto o cajas.`);
     });
@@ -225,6 +229,7 @@ class LlenadoPuertoService {
       // 1. Contenedor
       let linea = await this.buscarLineaContenedor(codigo);
       let contenedorCreado = false;
+      if (!linea && complemento) throw boom.badRequest(`El contenedor ${codigo} no existe.`);
       if (!linea) {
         if (!FORMATO_CONTENEDOR.test(codigo)) throw boom.badRequest('El contenedor debe tener el formato ABCD1234567 (4 letras y 7 numeros).');
         if (!body.crearContenedor) throw boom.badRequest(`El contenedor ${codigo} no existe. Marca "crear contenedor" para crearlo.`);
@@ -286,6 +291,7 @@ class LlenadoPuertoService {
             id_contenedor: linea.id_contenedor,
             id_usuario: user.id,
             fecha_rechazo: fecha,
+            origen: 'llenado',
           }, { transaction }));
         }
         await transaction.commit();
