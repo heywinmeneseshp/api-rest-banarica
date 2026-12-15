@@ -215,7 +215,7 @@ class CostosLogisticosService {
   }
 
   async listarItems(q = '') {
-    const cols = 'id, codigo, nombre, descripcion, unidad, precio_ref, tipo_costo_default, tipos_caja, clientes, updatedAt AS updated_at';
+    const cols = 'id, codigo, nombre, descripcion, unidad, precio_ref, tipo_costo_default, tipos_caja, clientes, reparto_articulo, updatedAt AS updated_at';
     const filas = q
       ? await select(`SELECT ${cols} FROM costos_items_catalog WHERE nombre LIKE :t OR codigo LIKE :t ORDER BY nombre LIMIT 30`, { t: `%${q}%` })
       : await select(`SELECT ${cols} FROM costos_items_catalog ORDER BY nombre`);
@@ -239,13 +239,15 @@ class CostosLogisticosService {
     const tipos = conTipos ? ids(data.tipos_caja) : null;
     const conClientes = Array.isArray(data.clientes);
     const clientes = conClientes ? ids(data.clientes) : null;
+    const conReparto = data.reparto_articulo !== undefined;
+    const reparto = conReparto ? texto(data.reparto_articulo) : null;
     if (data.id) {
       await exec(`UPDATE costos_items_catalog SET codigo=:codigo, nombre=:nombre, descripcion=:descripcion, unidad=:unidad,
-        precio_ref=:precio, tipo_costo_default=:tipo${conTipos ? ', tipos_caja=:tipos' : ''}${conClientes ? ', clientes=:clientes' : ''} WHERE id=:id`,
-        { ...valores, tipos, clientes, id: data.id });
+        precio_ref=:precio, tipo_costo_default=:tipo${conTipos ? ', tipos_caja=:tipos' : ''}${conClientes ? ', clientes=:clientes' : ''}${conReparto ? ', reparto_articulo=:reparto' : ''} WHERE id=:id`,
+        { ...valores, tipos, clientes, reparto, id: data.id });
     } else {
-      await exec(`INSERT INTO costos_items_catalog (codigo, nombre, descripcion, unidad, precio_ref, tipo_costo_default, tipos_caja, clientes)
-        VALUES (:codigo, :nombre, :descripcion, :unidad, :precio, :tipo, :tipos, :clientes)`, { ...valores, tipos, clientes });
+      await exec(`INSERT INTO costos_items_catalog (codigo, nombre, descripcion, unidad, precio_ref, tipo_costo_default, tipos_caja, clientes, reparto_articulo)
+        VALUES (:codigo, :nombre, :descripcion, :unidad, :precio, :tipo, :tipos, :clientes, :reparto)`, { ...valores, tipos, clientes, reparto });
     }
   }
 
@@ -880,7 +882,12 @@ class CostosLogisticosService {
     }
     const restricciones = new Map();
     const tipoDeConcepto = new Map();
-    for (const r of await select('SELECT nombre, codigo, tipos_caja, clientes, tipo_costo_default FROM costos_items_catalog')) {
+    const articuloDeConcepto = new Map(); // item -> consecutivo del articulo cuyos seriales usados definen el reparto
+    for (const r of await select('SELECT nombre, codigo, tipos_caja, clientes, tipo_costo_default, reparto_articulo FROM costos_items_catalog')) {
+      if (r.reparto_articulo) {
+        if (r.nombre) articuloDeConcepto.set(upper(r.nombre), upper(r.reparto_articulo));
+        if (r.codigo) articuloDeConcepto.set(upper(r.codigo), upper(r.reparto_articulo));
+      }
       if (r.tipo_costo_default) {
         if (r.nombre) tipoDeConcepto.set(upper(r.nombre), upper(r.tipo_costo_default));
         if (r.codigo) tipoDeConcepto.set(upper(r.codigo), upper(r.tipo_costo_default));
@@ -891,6 +898,27 @@ class CostosLogisticosService {
       const v = { tipos: tipos.length ? new Set(tipos) : null, clientes: clis.length ? new Set(clis) : null };
       if (r.nombre) restricciones.set(upper(r.nombre), v);
       if (r.codigo) restricciones.set(upper(r.codigo), v);
+    }
+    // Seriales usados de cada articulo por contenedor en su semana (cualquier motivo: llenado, inspeccion
+    // antinarcoticos, transbordo...). Ej.: llenado en finca + inspeccionado = 2 kits.
+    const usosArticulo = new Map(); // articulo -> Map(contenedor|semana -> cantidad)
+    const articulos = [...new Set(articuloDeConcepto.values())];
+    if (articulos.length) {
+      const filasUso = await select(`
+        SELECT UPPER(sa.cons_producto) AS articulo, ct.contenedor, s.consecutivo AS semana, COUNT(DISTINCT sa.id) AS usados
+        FROM serial_de_articulos sa
+        JOIN Contenedors ct ON ct.id = sa.id_contenedor
+        JOIN Listados l ON l.id_contenedor = ct.id AND COALESCE(l.habilitado, 1) = 1
+        JOIN Embarques e ON e.id = l.id_embarque
+        JOIN semanas s ON s.id = e.id_semana
+        WHERE UPPER(sa.cons_producto) IN (:articulos)
+          AND sa.fecha_de_uso BETWEEN DATE_SUB(s.fecha_inicio, INTERVAL 10 DAY) AND DATE_ADD(s.fecha_fin, INTERVAL 10 DAY)
+        GROUP BY UPPER(sa.cons_producto), ct.contenedor, s.consecutivo
+      `, { articulos });
+      for (const f of filasUso) {
+        if (!usosArticulo.has(f.articulo)) usosArticulo.set(f.articulo, new Map());
+        usosArticulo.get(f.articulo).set(`${upper(f.contenedor)}|${upper(f.semana)}`, Number(f.usados) || 0);
+      }
     }
     // Restriccion completa de una linea: la del item + la de su tipo de costo.
     const restriccionDe = (it) => {
@@ -903,19 +931,21 @@ class CostosLogisticosService {
     const combosCont = new Map();
     const lugarCont = new Map();
     const inspCont = new Set();
-    if (restricciones.size || tiposCosto.size) {
+    if (restricciones.size || tiposCosto.size || articulos.length) {
       const filasCombo = await select(`
-        SELECT DISTINCT ct.contenedor, s.consecutivo AS semana, l.id_producto
+        SELECT ct.contenedor, s.consecutivo AS semana, l.id_producto
         FROM Listados l
         JOIN Contenedors ct ON ct.id = l.id_contenedor
         LEFT JOIN Embarques e ON e.id = l.id_embarque
         LEFT JOIN semanas s ON s.id = e.id_semana
         WHERE COALESCE(l.habilitado, 1) = 1 AND l.id_producto IS NOT NULL
+        GROUP BY ct.contenedor, s.consecutivo, l.id_producto
       `);
       for (const f of filasCombo) {
         const k = `${upper(f.contenedor)}|${upper(f.semana)}`;
         if (!combosCont.has(k)) combosCont.set(k, new Set());
         combosCont.get(k).add(Number(f.id_producto));
+
       }
       // Puerto: alguna linea del contenedor se lleno en el almacen PORT (mismo criterio del informe Exportado).
       const filasLugar = await select(`
@@ -970,6 +1000,47 @@ class CostosLogisticosService {
       push(porMes, upper(c.mes), c);
       push(porAnho, String(c.anho || ''), c);
     }
+    // Seriales usados en el Programador sin contenedor: se relacionan por el producto (tipo de caja) de la
+    // linea. Si la linea lleva varios productos (incluso de clientes distintos), el serial se parte primero
+    // en partes iguales por producto, y cada parte se divide en partes iguales entre los contenedores de la
+    // semana que llevan ese producto. Si ningun contenedor de la semana lleva ninguno, entre todos los de la semana.
+    // (Los que quedaron con contenedor ya se contaron en su contenedor.)
+    if (articulos.length) {
+      const tps = db.programacion_serial.getTableName();
+      const tp = db.programacion.getTableName();
+      const tv = db.productos_viajes.getTableName();
+      const productosLinea = new Map();
+      for (const r of await select(`SELECT programacion_id, producto_id FROM ${tv} WHERE activo = 1 AND producto_id IS NOT NULL`)) {
+        const k = String(r.programacion_id);
+        if (!productosLinea.has(k)) productosLinea.set(k, new Set());
+        productosLinea.get(k).add(Number(r.producto_id));
+      }
+      const filasProg = await select(`
+        SELECT p.id AS programacion_id, UPPER(sa.cons_producto) AS articulo, UPPER(TRIM(p.semana)) AS semana,
+               COUNT(DISTINCT sa.id) AS usados
+        FROM ${tps} ps
+        JOIN serial_de_articulos sa ON sa.id = ps.serial_articulo_id
+        JOIN ${tp} p ON p.id = ps.programacion_id
+        WHERE ps.activo = 1 AND sa.id_contenedor IS NULL AND UPPER(sa.cons_producto) IN (:articulos)
+        GROUP BY p.id, UPPER(sa.cons_producto), UPPER(TRIM(p.semana))
+      `, { articulos });
+      for (const f of filasProg) {
+        const deSemana = [...new Map((porSem.get(f.semana) || []).map((c) => [`${upper(c.contenedor)}|${upper(c.semana)}`, c])).keys()];
+        const prods = productosLinea.get(String(f.programacion_id));
+        // Contenedores de la semana por cada producto de la linea (solo productos que alguno lleva).
+        const grupos = [...(prods || [])]
+          .map((id) => deSemana.filter((k) => (combosCont.get(k) || new Set()).has(id)))
+          .filter((g) => g.length);
+        if (!grupos.length && deSemana.length) grupos.push(deSemana);
+        if (!grupos.length) continue;
+        if (!usosArticulo.has(f.articulo)) usosArticulo.set(f.articulo, new Map());
+        const m = usosArticulo.get(f.articulo);
+        const porProducto = Number(f.usados) / grupos.length;
+        for (const g of grupos) {
+          for (const k of g) m.set(k, (m.get(k) || 0) + porProducto / g.length);
+        }
+      }
+    }
 
     const semanaFiltro = upper(semana);
     const trms = new Map();
@@ -1012,6 +1083,16 @@ class CostosLogisticosService {
       else if (nivel === 'semana') cubre = porSem.get(upper(it.semana)) || [];
       else if (nivel === 'mes') cubre = porMes.get(upper(it.mes)) || [];
       else if (nivel === 'año') cubre = porAnho.get(String(it.anho || '')) || [];
+      // Items repartidos por seriales usados (kits, sellos): las facturas son compras al por mayor, asi que
+      // no importa la semana de la factura. Todo lo del item en el año se reparte entre los seriales usados
+      // ese año: valor por unidad = total del año / seriales usados, y cada contenedor paga los que uso.
+      const articulo = articuloDeConcepto.get(upper(it.concepto));
+      const porUsos = articulo && usosArticulo.has(articulo);
+      if (porUsos && nivel !== 'contenedor') {
+        const anho = String(it.anho || (String(it.semana || '').match(/(\d{4})$/) || [])[1]
+          || (String(it.mes || '').match(/(\d{4})/) || [])[1] || '');
+        if (anho) cubre = porAnho.get(anho) || [];
+      }
       it.tipoCostoEfectivo = upper(it.tipo_costo) || tipoDeConcepto.get(upper(it.concepto)) || '';
       let restr = restriccionDe(it);
       // Una linea asociada directamente a un contenedor ya dice a cual va: el tipo de costo
@@ -1019,7 +1100,8 @@ class CostosLogisticosService {
       if (restr && nivel === 'contenedor') {
         restr = restr.tipos || restr.clientes ? { ...restr, lugar: null, inspeccion: false } : null;
       }
-      const todos = [...new Map(cubre.map((c) => [upper(c.contenedor), c])).values()];
+      // Un contenedor se reutiliza en varias semanas del año: en el reparto por usos cada uso cuenta aparte.
+      const todos = [...new Map(cubre.map((c) => [porUsos ? `${upper(c.contenedor)}|${upper(c.semana)}` : upper(c.contenedor), c])).values()];
       // Si el item solo aplica a ciertos clientes / tipos de caja, se reparte solo entre esos contenedores.
       const unicos = restr ? todos.filter((c) => aplica(restr, c)) : todos;
       it.motivoSinAsignar = todos.length && !unicos.length ? 'restriccion' : null;
@@ -1032,9 +1114,20 @@ class CostosLogisticosService {
       }
       // El costo se reparte entre todos los contenedores que cubre el ítem; si se filtra una
       // semana, solo se muestra la parte que le toca a los contenedores de esa semana.
-      const parte = monto / unicos.length;
-      const parteUsd = montoUsd / unicos.length;
-      for (const c of unicos) {
+      // Por defecto, partes iguales. Si el item se reparte por seriales usados de un articulo (kits),
+      // cada contenedor lleva tantas partes como seriales uso; si ninguno tiene usos, partes iguales.
+      const usos = porUsos ? usosArticulo.get(articulo) : null;
+      let pesos = unicos.map(() => 1);
+      if (usos) {
+        const p = unicos.map((c) => usos.get(`${upper(c.contenedor)}|${upper(c.semana)}`) || 0);
+        if (p.some((x) => x > 0)) pesos = p;
+      }
+      const totalPeso = pesos.reduce((s2, x) => s2 + x, 0);
+      for (let n = 0; n < unicos.length; n += 1) {
+        const c = unicos[n];
+        if (!pesos[n]) continue;
+        const parte = (monto * pesos[n]) / totalPeso;
+        const parteUsd = (montoUsd * pesos[n]) / totalPeso;
         if (semanaFiltro && upper(c.semana) !== semanaFiltro) continue;
         const reg = cliente(c);
         sumar(reg, parte, parteUsd, nivel);
