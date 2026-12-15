@@ -151,6 +151,18 @@ router.post('/contenedores-cache', ruta(async (req, res) => {
   res.json({ mismatches: await service.validarContenedores(req.body) });
 }));
 router.get('/costo-por-cliente', ruta(async (req, res) => res.json(await service.costoPorCliente({ desde: req.query.desde, hasta: req.query.hasta, semana: req.query.semana, concepto: req.query.concepto }))));
+router.get('/costo-por-caja', ruta(async (req, res) => res.json(await service.costoPorCaja({ desde: req.query.desde, hasta: req.query.hasta, semana: req.query.semana, concepto: req.query.concepto }))));
+router.get('/costo-por-caja/pendientes', ruta(async (req, res) => res.json(await service.costoPorCajaPendientes({
+  signo: req.query.signo, desde: req.query.desde, hasta: req.query.hasta, semana: req.query.semana, concepto: req.query.concepto,
+}))));
+router.get('/costo-por-caja/detalle', ruta(async (req, res) => res.json(await service.costoPorCajaDetalle({
+  grupo: req.query.grupo, nombre: req.query.nombre, concepto: req.query.concepto, signo: req.query.signo,
+  desde: req.query.desde, hasta: req.query.hasta, semana: req.query.semana,
+}))));
+router.post('/contenedores-son-booking', ruta(async (req, res) => {
+  if (!Array.isArray(req.body?.contenedores)) throw boom.badRequest('Se esperaba contenedores[]');
+  res.json({ sonBooking: await service.contenedoresQueSonBooking(req.body.contenedores) });
+}));
 router.post('/bookings-sin-contenedor', ruta(async (req, res) => {
   if (!Array.isArray(req.body?.bookings)) throw boom.badRequest('Se esperaba bookings[]');
   res.json({ sinContenedor: await service.bookingsSinContenedor(req.body.bookings) });

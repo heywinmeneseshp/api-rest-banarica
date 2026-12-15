@@ -36,9 +36,11 @@ const FIRMA_REGEX = /^data:image\/(png|jpeg|jpg);base64,[A-Za-z0-9+/=]+$/;
 
 router.get("/firma/mia", passport.authenticate('jwt', { session: false }), async (req, res, next) => {
   try {
-    const [fila] = await db.sequelize.query('SELECT firma FROM usuario_firmas WHERE username = :u',
+    const [fila] = await db.sequelize.query(
+      `SELECT u.cargo, u.cedula, f.firma FROM ${db.usuarios.getTableName()} u
+         LEFT JOIN usuario_firmas f ON f.username = u.username WHERE u.username = :u`,
       { replacements: { u: req.user.username }, type: db.Sequelize.QueryTypes.SELECT });
-    res.json({ firma: fila?.firma || null });
+    res.json({ firma: fila?.firma || null, cargo: fila?.cargo || '', cedula: fila?.cedula || '' });
   } catch (error) {
     next(error);
   }
@@ -64,12 +66,14 @@ router.put("/firma/mia", passport.authenticate('jwt', { session: false }), async
   }
 });
 
-// Usuarios que tienen firma cargada (para elegir el firmante de un formato).
+// Usuarios activos, indicando si tienen firma cargada (para elegir el firmante de un formato).
 router.get("/firma/usuarios", passport.authenticate('jwt', { session: false }), async (req, res, next) => {
   try {
     const filas = await db.sequelize.query(
-      `SELECT u.username, u.nombre, u.apellido FROM usuario_firmas f
-         JOIN ${db.usuarios.getTableName()} u ON u.username = f.username
+      `SELECT u.username, u.nombre, u.apellido, (f.username IS NOT NULL) AS tiene_firma
+         FROM ${db.usuarios.getTableName()} u
+         LEFT JOIN usuario_firmas f ON f.username = u.username
+        WHERE COALESCE(u.isBlock, 0) = 0
         ORDER BY u.nombre, u.apellido`,
       { type: db.Sequelize.QueryTypes.SELECT }
     );

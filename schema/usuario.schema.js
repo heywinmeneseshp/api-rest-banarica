@@ -32,6 +32,8 @@ const actualizarUsuario = Joi.object({
   email: email,
   password: password,
   tel: tel,
+  cargo: Joi.string().allow('', null).max(255),
+  cedula: Joi.string().allow('', null).max(30),
   id_rol: id_rol,
   isBlock: isBlock
 });

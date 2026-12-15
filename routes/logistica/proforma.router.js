@@ -80,12 +80,12 @@ router.get('/', passport.authenticate('jwt', { session: false }), async (req, re
     let firmante = null;
     if (firmanteUsername) {
       const [u] = await db.sequelize.query(
-        `SELECT u.username, u.nombre, u.apellido, f.firma FROM ${T('usuarios')} u
+        `SELECT u.username, u.nombre, u.apellido, u.cargo, u.cedula, f.firma FROM ${T('usuarios')} u
            LEFT JOIN usuario_firmas f ON f.username = u.username
           WHERE u.username = :u`,
         { replacements: { u: firmanteUsername }, type: db.Sequelize.QueryTypes.SELECT }
       );
-      if (u) firmante = { username: u.username, nombre: [u.nombre, u.apellido].filter(Boolean).join(' ').trim(), firma: u.firma || null };
+      if (u) firmante = { username: u.username, nombre: [u.nombre, u.apellido].filter(Boolean).join(' ').trim(), firma: u.firma || null, cargo: u.cargo || '', cedula: u.cedula || '' };
     }
     res.json({
       semana,

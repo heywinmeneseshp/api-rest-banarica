@@ -24,6 +24,8 @@ module.exports = (sequelize, DataTypes) => {
     password_reminder_sent_at: DataTypes.DATE,
     password_blocked_at: DataTypes.DATE,
     tel: DataTypes.STRING,
+    cargo: DataTypes.STRING,
+    cedula: DataTypes.STRING,
     id_rol: DataTypes.STRING,
     isBlock: DataTypes.BOOLEAN
   }, {

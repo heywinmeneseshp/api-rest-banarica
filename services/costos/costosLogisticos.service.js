@@ -10,6 +10,16 @@ const select = (sql, replacements = {}, transaction) => sequelize.query(sql, { t
 const exec = (sql, replacements = {}, transaction) => sequelize.query(sql, { replacements, transaction });
 
 // Fecha (Date o texto) -> 'YYYY-MM-DD'.
+// tipos_caja / clientes del maestro de items: JSON de ids ("[5,7]"); vacio = aplica a todos.
+const parseTiposCaja = (v) => {
+  try {
+    const a = typeof v === 'string' ? JSON.parse(v) : v;
+    return Array.isArray(a) ? a.map(Number).filter((n) => Number.isInteger(n) && n > 0) : [];
+  } catch {
+    return [];
+  }
+};
+
 const ymd = (v) => {
   if (!v) return null;
   if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v.toISOString().slice(0, 10);
@@ -205,11 +215,11 @@ class CostosLogisticosService {
   }
 
   async listarItems(q = '') {
-    const cols = 'id, codigo, nombre, descripcion, unidad, precio_ref, tipo_costo_default, updatedAt AS updated_at';
+    const cols = 'id, codigo, nombre, descripcion, unidad, precio_ref, tipo_costo_default, tipos_caja, clientes, updatedAt AS updated_at';
     const filas = q
       ? await select(`SELECT ${cols} FROM costos_items_catalog WHERE nombre LIKE :t OR codigo LIKE :t ORDER BY nombre LIMIT 30`, { t: `%${q}%` })
       : await select(`SELECT ${cols} FROM costos_items_catalog ORDER BY nombre`);
-    return filas.map((f) => ({ ...f, precio_ref: num(f.precio_ref) }));
+    return filas.map((f) => ({ ...f, precio_ref: num(f.precio_ref), tipos_caja: parseTiposCaja(f.tipos_caja), clientes: parseTiposCaja(f.clientes) }));
   }
 
   async guardarItem(data) {
@@ -223,12 +233,19 @@ class CostosLogisticosService {
       precio: num(data.precio_ref),
       tipo: texto(data.tipo_costo_default),
     };
+    // tipos_caja solo se cambia si viene en los datos (la carga masiva de items no lo trae).
+    const ids = (a) => JSON.stringify([...new Set(a.map(Number).filter((n) => Number.isInteger(n) && n > 0))]);
+    const conTipos = Array.isArray(data.tipos_caja);
+    const tipos = conTipos ? ids(data.tipos_caja) : null;
+    const conClientes = Array.isArray(data.clientes);
+    const clientes = conClientes ? ids(data.clientes) : null;
     if (data.id) {
       await exec(`UPDATE costos_items_catalog SET codigo=:codigo, nombre=:nombre, descripcion=:descripcion, unidad=:unidad,
-        precio_ref=:precio, tipo_costo_default=:tipo WHERE id=:id`, { ...valores, id: data.id });
+        precio_ref=:precio, tipo_costo_default=:tipo${conTipos ? ', tipos_caja=:tipos' : ''}${conClientes ? ', clientes=:clientes' : ''} WHERE id=:id`,
+        { ...valores, tipos, clientes, id: data.id });
     } else {
-      await exec(`INSERT INTO costos_items_catalog (codigo, nombre, descripcion, unidad, precio_ref, tipo_costo_default)
-        VALUES (:codigo, :nombre, :descripcion, :unidad, :precio, :tipo)`, valores);
+      await exec(`INSERT INTO costos_items_catalog (codigo, nombre, descripcion, unidad, precio_ref, tipo_costo_default, tipos_caja, clientes)
+        VALUES (:codigo, :nombre, :descripcion, :unidad, :precio, :tipo, :tipos, :clientes)`, { ...valores, tipos, clientes });
     }
   }
 
@@ -818,7 +835,9 @@ class CostosLogisticosService {
   // factura; las notas crédito restan según el sentido del tipo de documento) y se reparte en
   // partes iguales entre los contenedores que cubre su nivel de asociación (contenedor, booking,
   // semana, mes o año); cada contenedor pertenece al cliente de su embarque.
-  async costoPorCliente({ desde, hasta, semana, concepto } = {}) {
+  // alContenedor(c, monto, montoUsd): opcional, recibe la parte de cada item que le toca a cada contenedor.
+  // alSinAsignar(it, monto, montoUsd, nivel): opcional, recibe los items que no cubren ningun contenedor.
+  async costoPorCliente({ desde, hasta, semana, concepto } = {}, alContenedor = null, alSinAsignar = null) {
     const params = {};
     const donde = [];
     if (desde) { donde.push('f.fecha >= :desde'); params.desde = desde; }
@@ -827,7 +846,7 @@ class CostosLogisticosService {
     // Los items marcados para cobrar a un tercero no son costo de los clientes: viven en "Pendiente por cobrar".
     donde.push('NOT EXISTS (SELECT 1 FROM costos_cobros cb WHERE cb.item_id = i.id)');
     const items = await select(`
-      SELECT i.id, i.semana, i.mes, i.anho, i.id_contenedor, i.booking, i.divisa, i.cantidad, i.valor_unitario,
+      SELECT i.id, i.concepto, i.tipo_costo, i.semana, i.mes, i.anho, i.id_contenedor, i.booking, i.divisa, i.cantidad, i.valor_unitario,
              i.nivel_asociacion, f.fecha, COALESCE(t.sentido, 'resta') AS sentido
       FROM costos_factura_items i
       JOIN costos_facturas f ON f.id = i.factura_id
@@ -843,8 +862,100 @@ class CostosLogisticosService {
       LEFT JOIN Embarques e ON e.id = l.id_embarque
       LEFT JOIN clientes c ON c.id = e.id_cliente
       LEFT JOIN semanas s ON s.id = e.id_semana
+      -- Solo filas habilitadas: las deshabilitadas (p. ej. desvinculadas a un embarque N/A) no son el embarque real.
+      WHERE COALESCE(l.habilitado, 1) = 1
     `);
     const upper = (v) => String(v || '').trim().toUpperCase();
+    // Restricciones del maestro de items: a que clientes y tipos de caja aplica cada concepto.
+    // Ademas, el tipo de costo (de la linea, o el del item en el maestro) limita a que contenedores va:
+    // Inspeccion -> solo inspeccionados (serial INSP02); Puerto -> llenados en puerto; Finca -> en finca.
+    const tiposCosto = new Map();
+    for (const r of await select('SELECT codigo, aplica_finca, aplica_puerto, aplica_inspeccion, aplica_todos FROM costos_tipos_costo')) {
+      if (Number(r.aplica_todos)) continue;
+      const finca = !!Number(r.aplica_finca);
+      const puerto = !!Number(r.aplica_puerto);
+      const inspeccion = !!Number(r.aplica_inspeccion);
+      if (!finca && !puerto && !inspeccion) continue;
+      tiposCosto.set(upper(r.codigo), { lugar: finca && !puerto ? 'finca' : (puerto && !finca ? 'puerto' : null), inspeccion });
+    }
+    const restricciones = new Map();
+    const tipoDeConcepto = new Map();
+    for (const r of await select('SELECT nombre, codigo, tipos_caja, clientes, tipo_costo_default FROM costos_items_catalog')) {
+      if (r.tipo_costo_default) {
+        if (r.nombre) tipoDeConcepto.set(upper(r.nombre), upper(r.tipo_costo_default));
+        if (r.codigo) tipoDeConcepto.set(upper(r.codigo), upper(r.tipo_costo_default));
+      }
+      const tipos = parseTiposCaja(r.tipos_caja);
+      const clis = parseTiposCaja(r.clientes);
+      if (!tipos.length && !clis.length) continue;
+      const v = { tipos: tipos.length ? new Set(tipos) : null, clientes: clis.length ? new Set(clis) : null };
+      if (r.nombre) restricciones.set(upper(r.nombre), v);
+      if (r.codigo) restricciones.set(upper(r.codigo), v);
+    }
+    // Restriccion completa de una linea: la del item + la de su tipo de costo.
+    const restriccionDe = (it) => {
+      const base = restricciones.get(upper(it.concepto)) || null;
+      const tc = tiposCosto.get(upper(it.tipo_costo) || tipoDeConcepto.get(upper(it.concepto)) || '') || null;
+      if (!base && !tc) return null;
+      return { tipos: base?.tipos || null, clientes: base?.clientes || null, lugar: tc?.lugar || null, inspeccion: !!tc?.inspeccion };
+    };
+    // Datos de cada contenedor en su semana: tipos de caja, si se lleno en puerto y si fue inspeccionado.
+    const combosCont = new Map();
+    const lugarCont = new Map();
+    const inspCont = new Set();
+    if (restricciones.size || tiposCosto.size) {
+      const filasCombo = await select(`
+        SELECT DISTINCT ct.contenedor, s.consecutivo AS semana, l.id_producto
+        FROM Listados l
+        JOIN Contenedors ct ON ct.id = l.id_contenedor
+        LEFT JOIN Embarques e ON e.id = l.id_embarque
+        LEFT JOIN semanas s ON s.id = e.id_semana
+        WHERE COALESCE(l.habilitado, 1) = 1 AND l.id_producto IS NOT NULL
+      `);
+      for (const f of filasCombo) {
+        const k = `${upper(f.contenedor)}|${upper(f.semana)}`;
+        if (!combosCont.has(k)) combosCont.set(k, new Set());
+        combosCont.get(k).add(Number(f.id_producto));
+      }
+      // Puerto: alguna linea del contenedor se lleno en el almacen PORT (mismo criterio del informe Exportado).
+      const filasLugar = await select(`
+        SELECT ct.contenedor, s.consecutivo AS semana, MAX(CASE WHEN a.consecutivo = 'PORT' THEN 1 ELSE 0 END) AS puerto
+        FROM Listados l
+        JOIN Contenedors ct ON ct.id = l.id_contenedor
+        LEFT JOIN Embarques e ON e.id = l.id_embarque
+        LEFT JOIN semanas s ON s.id = e.id_semana
+        LEFT JOIN almacenes a ON a.id = l.id_lugar_de_llenado
+        WHERE COALESCE(l.habilitado, 1) = 1
+        GROUP BY ct.contenedor, s.consecutivo
+      `);
+      for (const f of filasLugar) lugarCont.set(`${upper(f.contenedor)}|${upper(f.semana)}`, Number(f.puerto) ? 'puerto' : 'finca');
+      // Inspeccionado: tiene serial usado con motivo INSP02 cerca de las fechas de su semana (los
+      // contenedores se reutilizan, por eso se compara la fecha de uso con la semana del embarque).
+      const filasInsp = await select(`
+        SELECT DISTINCT ct.contenedor, s.consecutivo AS semana
+        FROM Listados l
+        JOIN Contenedors ct ON ct.id = l.id_contenedor
+        JOIN Embarques e ON e.id = l.id_embarque
+        JOIN semanas s ON s.id = e.id_semana
+        JOIN serial_de_articulos sa ON sa.id_contenedor = ct.id
+        JOIN MotivoDeUsos m ON m.id = sa.id_motivo_de_uso AND m.consecutivo = 'INSP02'
+        WHERE COALESCE(l.habilitado, 1) = 1
+          AND sa.fecha_de_uso BETWEEN DATE_SUB(s.fecha_inicio, INTERVAL 10 DAY) AND DATE_ADD(s.fecha_fin, INTERVAL 10 DAY)
+      `);
+      for (const f of filasInsp) inspCont.add(`${upper(f.contenedor)}|${upper(f.semana)}`);
+    }
+    const aplica = (restr, c) => {
+      if (!restr) return true;
+      const kc = `${upper(c.contenedor)}|${upper(c.semana)}`;
+      if (restr.lugar && lugarCont.get(kc) !== restr.lugar) return false;
+      if (restr.inspeccion && !inspCont.has(kc)) return false;
+      if (restr.clientes && !restr.clientes.has(Number(c.id_cliente))) return false;
+      if (restr.tipos) {
+        const cmb = combosCont.get(`${upper(c.contenedor)}|${upper(c.semana)}`);
+        if (!cmb || ![...cmb].some((x) => restr.tipos.has(x))) return false;
+      }
+      return true;
+    };
     for (const c of conts) c.mes = calcMesDesdeRango(c.fecha_inicio, c.fecha_fin);
     const porCont = new Map();
     const porBook = new Map();
@@ -901,9 +1012,22 @@ class CostosLogisticosService {
       else if (nivel === 'semana') cubre = porSem.get(upper(it.semana)) || [];
       else if (nivel === 'mes') cubre = porMes.get(upper(it.mes)) || [];
       else if (nivel === 'año') cubre = porAnho.get(String(it.anho || '')) || [];
-      const unicos = [...new Map(cubre.map((c) => [upper(c.contenedor), c])).values()];
+      it.tipoCostoEfectivo = upper(it.tipo_costo) || tipoDeConcepto.get(upper(it.concepto)) || '';
+      let restr = restriccionDe(it);
+      // Una linea asociada directamente a un contenedor ya dice a cual va: el tipo de costo
+      // (puerto/finca/inspeccion) solo filtra cuando la linea cubre varios (booking, semana, mes, año).
+      if (restr && nivel === 'contenedor') {
+        restr = restr.tipos || restr.clientes ? { ...restr, lugar: null, inspeccion: false } : null;
+      }
+      const todos = [...new Map(cubre.map((c) => [upper(c.contenedor), c])).values()];
+      // Si el item solo aplica a ciertos clientes / tipos de caja, se reparte solo entre esos contenedores.
+      const unicos = restr ? todos.filter((c) => aplica(restr, c)) : todos;
+      it.motivoSinAsignar = todos.length && !unicos.length ? 'restriccion' : null;
       if (!unicos.length) {
-        if (!semanaFiltro || upper(it.semana) === semanaFiltro) sumar(sinAsignar, monto, montoUsd, nivel);
+        if (!semanaFiltro || upper(it.semana) === semanaFiltro) {
+          sumar(sinAsignar, monto, montoUsd, nivel);
+          if (alSinAsignar) alSinAsignar(it, monto, montoUsd, nivel);
+        }
         continue;
       }
       // El costo se reparte entre todos los contenedores que cubre el ítem; si se filtra una
@@ -915,6 +1039,7 @@ class CostosLogisticosService {
         const reg = cliente(c);
         sumar(reg, parte, parteUsd, nivel);
         reg.contenedores.add(upper(c.contenedor));
+        if (alContenedor) alContenedor(c, parte, parteUsd, it, restr);
       }
     }
 
@@ -925,6 +1050,321 @@ class CostosLogisticosService {
     const lista = [...clientes.values()].map(fila).sort((a, b) => b.total - a.total);
     if (sinAsignar.total !== 0 || sinAsignar.totalUsd !== 0) lista.push(fila(sinAsignar));
     return { filas: lista, itemsSinTrm: sinTrm };
+  }
+
+  // Costo promedio por caja: el costo de cada contenedor (mismo reparto de "Costo por cliente") se
+  // divide entre sus cajas exportadas (Listados de ese contenedor en esa semana), y cada caja se
+  // asigna a su cliente y a su tipo de caja (combo). Promedio = costo / cajas de los contenedores
+  // que recibieron costo. El costo sin contenedor ("Sin asignar") no entra en el promedio.
+  async costoPorCaja(filtros = {}) {
+    const upper = (v) => String(v || '').trim().toUpperCase();
+    const clave = (cont, sem) => `${upper(cont)}|${upper(sem)}`;
+    // contenedor|semana -> { cop, usd, items: Map(concepto -> { cop, usd, tipos }) }. tipos: Set de combos a
+    // los que aplica el item (null = todos); dentro del contenedor solo se reparte entre esas cajas.
+    const costo = new Map();
+    const porTipo = new Map(); // codigo tipo de costo -> { cop, usd, conts:Set }
+    const resumenCliente = await this.costoPorCliente(filtros, (c, cop, usd, it, restr) => {
+      const k = clave(c.contenedor, c.semana);
+      const tc = it?.tipoCostoEfectivo || '';
+      if (!porTipo.has(tc)) porTipo.set(tc, { cop: 0, usd: 0, conts: new Set() });
+      const pt = porTipo.get(tc);
+      pt.cop += cop; pt.usd += usd; pt.conts.add(k);
+      if (!costo.has(k)) costo.set(k, { cop: 0, usd: 0, items: new Map() });
+      const r = costo.get(k);
+      r.cop += cop;
+      r.usd += usd;
+      const concepto = String(it?.concepto || 'Sin concepto').trim() || 'Sin concepto';
+      if (!r.items.has(concepto)) r.items.set(concepto, { cop: 0, usd: 0, tipos: restr?.tipos || null });
+      const ri = r.items.get(concepto);
+      ri.cop += cop;
+      ri.usd += usd;
+    });
+
+    const cajas = await select(`
+      SELECT ct.contenedor, s.consecutivo AS semana, e.id_cliente, c.razon_social AS cliente,
+             l.id_producto AS id_combo, co.nombre AS combo, SUM(l.cajas_unidades) AS cajas
+      FROM Listados l
+      JOIN Contenedors ct ON ct.id = l.id_contenedor
+      LEFT JOIN Embarques e ON e.id = l.id_embarque
+      LEFT JOIN clientes c ON c.id = e.id_cliente
+      LEFT JOIN semanas s ON s.id = e.id_semana
+      LEFT JOIN combos co ON co.id = l.id_producto
+      -- Solo filas habilitadas: las deshabilitadas (p. ej. desvinculadas a un embarque N/A) no son el embarque real.
+      WHERE COALESCE(l.habilitado, 1) = 1
+      GROUP BY ct.contenedor, s.consecutivo, e.id_cliente, c.razon_social, l.id_producto, co.nombre
+    `);
+    const porCont = new Map();
+    for (const f of cajas) {
+      const k = clave(f.contenedor, f.semana);
+      if (!costo.has(k)) continue;
+      if (!porCont.has(k)) porCont.set(k, []);
+      porCont.get(k).push({ ...f, cajas: Number(f.cajas) || 0 });
+    }
+
+    const total = { cop: 0, usd: 0, cajas: 0, contenedores: 0 };
+    const clientes = new Map();
+    const combos = new Map();
+    let contSinCajas = 0;
+    let costoSinCajas = 0;
+    const reg = (m, k, nombre) => {
+      if (!m.has(k)) m.set(k, { nombre, cop: 0, usd: 0, cajas: 0, items: new Map() });
+      return m.get(k);
+    };
+    const sumarItem = (r, concepto, cop, usd) => {
+      r.cop += cop; r.usd += usd;
+      if (!r.items.has(concepto)) r.items.set(concepto, { cop: 0, usd: 0 });
+      const ri = r.items.get(concepto);
+      ri.cop += cop; ri.usd += usd;
+    };
+    for (const [k, c] of costo) {
+      const filas = porCont.get(k) || [];
+      const totCajas = filas.reduce((s, f) => s + f.cajas, 0);
+      if (!totCajas) { contSinCajas += 1; costoSinCajas += c.cop; continue; }
+      total.cop += c.cop; total.usd += c.usd; total.cajas += totCajas; total.contenedores += 1;
+      for (const f of filas) {
+        reg(clientes, f.id_cliente || 'sin', f.cliente || 'Sin cliente').cajas += f.cajas;
+        reg(combos, f.id_combo || 'sin', f.combo || 'Sin tipo de caja').cajas += f.cajas;
+      }
+      // Cada item se reparte por cajas; si aplica solo a ciertos tipos de caja, solo entre esas cajas.
+      for (const [concepto, v] of c.items) {
+        let elegibles = v.tipos ? filas.filter((f) => v.tipos.has(Number(f.id_combo))) : filas;
+        let base = elegibles.reduce((s, f) => s + f.cajas, 0);
+        if (!base) { elegibles = filas; base = totCajas; }
+        for (const f of elegibles) {
+          const peso = f.cajas / base;
+          sumarItem(reg(clientes, f.id_cliente || 'sin', f.cliente || 'Sin cliente'), concepto, v.cop * peso, v.usd * peso);
+          sumarItem(reg(combos, f.id_combo || 'sin', f.combo || 'Sin tipo de caja'), concepto, v.cop * peso, v.usd * peso);
+        }
+      }
+    }
+    const r2 = (n) => Math.round(n * 100) / 100;
+    // El costo se muestra siempre en positivo: si el neto sale negativo (facturas que restan segun su
+    // tipo de documento) se invierte el signo de todo, conservando lo que restan las notas credito.
+    const signo = total.cop < 0 ? -1 : 1;
+    const fila = (r) => ({
+      nombre: r.nombre, cajas: r.cajas, total: r2(signo * r.cop), totalUsd: r2(signo * r.usd),
+      porCaja: r.cajas ? r2((signo * r.cop) / r.cajas) : 0, porCajaUsd: r.cajas ? Math.round(((signo * r.usd) / r.cajas) * 10000) / 10000 : 0,
+    });
+    const conItems = (r) => ({
+      ...fila(r),
+      items: [...(r.items || new Map()).entries()]
+        .map(([concepto, v]) => fila({ nombre: concepto, cop: v.cop, usd: v.usd, cajas: r.cajas }))
+        .sort((a, b) => b.totalUsd - a.totalUsd),
+    });
+    const ordenar = (m) => [...m.values()].map(conItems).sort((a, b) => b.cajas - a.cajas);
+    const sinAsignar = (resumenCliente.filas || []).find((f) => f.cliente === 'Sin asignar');
+    // Por tipo de costo: total, aporte al costo promedio de una caja (total / todas las cajas) y costo por
+    // caja de los contenedores a los que aplica (total / cajas de esos contenedores).
+    const cajasDe = (k) => (porCont.get(k) || []).reduce((s2, f) => s2 + f.cajas, 0);
+    const nombresTipo = new Map((await select('SELECT codigo, nombre FROM costos_tipos_costo')).map((r) => [upper(r.codigo), r.nombre]));
+    // Todos los tipos del catalogo aparecen (aunque esten en 0) para que se vea que no tienen costos.
+    for (const cod of nombresTipo.keys()) if (!porTipo.has(cod)) porTipo.set(cod, { cop: 0, usd: 0, conts: new Set() });
+    const tiposCosto = [...porTipo.entries()].map(([cod, v]) => {
+      const cajasTipo = [...v.conts].reduce((s2, k) => s2 + cajasDe(k), 0);
+      return {
+        codigo: cod || null,
+        nombre: cod ? (nombresTipo.get(cod) || cod) : 'Sin tipo de costo',
+        contenedores: v.conts.size,
+        cajas: cajasTipo,
+        total: r2(signo * v.cop),
+        totalUsd: r2(signo * v.usd),
+        aportePorCaja: total.cajas ? r2((signo * v.cop) / total.cajas) : 0,
+        aportePorCajaUsd: total.cajas ? Math.round(((signo * v.usd) / total.cajas) * 10000) / 10000 : 0,
+        porCaja: cajasTipo ? r2((signo * v.cop) / cajasTipo) : 0,
+        porCajaUsd: cajasTipo ? Math.round(((signo * v.usd) / cajasTipo) * 10000) / 10000 : 0,
+      };
+    }).sort((a, b) => b.totalUsd - a.totalUsd);
+    return {
+      general: { ...fila({ nombre: 'General', ...total }), contenedores: total.contenedores },
+      clientes: ordenar(clientes),
+      tiposCaja: ordenar(combos),
+      tiposCosto,
+      signo,
+      contenedoresSinCajas: contSinCajas,
+      costoSinCajas: r2(signo * costoSinCajas),
+      costoSinAsignar: sinAsignar ? r2(signo * sinAsignar.total) : 0,
+      itemsSinTrm: resumenCliente.itemsSinTrm,
+    };
+  }
+
+  // Lo que no entra en el promedio del "Costo por caja":
+  // - sinAsignar: lineas de factura que no cubren ningun contenedor (booking/semana/mes sin listado,
+  //   contenedor que no existe o linea sin nivel), con su factura y el motivo.
+  // - sinCajas: contenedores que recibieron costo pero no tienen cajas en el listado.
+  async costoPorCajaPendientes({ signo, ...filtros } = {}) {
+    const upper = (v) => String(v || '').trim().toUpperCase();
+    const s = Number(signo) === -1 ? -1 : 1;
+    const r2 = (n) => Math.round(n * 100) / 100;
+    const sinAsig = new Map(); // itemId -> { monto, montoUsd, nivel }
+    const costoCont = new Map(); // contenedor|semana -> { contenedor, semana, booking, cliente, cop, usd }
+    await this.costoPorCliente(filtros, (c, cop, usd) => {
+      const k = `${upper(c.contenedor)}|${upper(c.semana)}`;
+      if (!costoCont.has(k)) costoCont.set(k, { contenedor: c.contenedor, semana: c.semana, booking: c.booking, cliente: c.cliente, cop: 0, usd: 0 });
+      const r = costoCont.get(k);
+      r.cop += cop; r.usd += usd;
+    }, (it, monto, montoUsd, nivel) => {
+      sinAsig.set(it.id, { monto, montoUsd, nivel, restriccion: it.motivoSinAsignar === 'restriccion' });
+    });
+
+    // Contenedores con costo y sin cajas en el listado.
+    const cajas = await select(`
+      SELECT ct.contenedor, s.consecutivo AS semana, SUM(l.cajas_unidades) AS cajas
+      FROM Listados l
+      JOIN Contenedors ct ON ct.id = l.id_contenedor
+      LEFT JOIN Embarques e ON e.id = l.id_embarque
+      LEFT JOIN semanas s ON s.id = e.id_semana
+      -- Solo filas habilitadas: las deshabilitadas (p. ej. desvinculadas a un embarque N/A) no son el embarque real.
+      WHERE COALESCE(l.habilitado, 1) = 1
+      GROUP BY ct.contenedor, s.consecutivo
+    `);
+    const conCajas = new Set(cajas.filter((f) => Number(f.cajas) > 0).map((f) => `${upper(f.contenedor)}|${upper(f.semana)}`));
+    const sinCajas = [...costoCont.entries()]
+      .filter(([k]) => !conCajas.has(k))
+      .map(([, r]) => ({ contenedor: r.contenedor, semana: r.semana, booking: r.booking, cliente: r.cliente || 'Sin cliente', total: r2(s * r.cop), totalUsd: r2(s * r.usd) }))
+      .sort((a, b) => b.total - a.total);
+
+    let lineas = [];
+    if (sinAsig.size) {
+      const filas = await select(`
+        SELECT i.id, i.concepto, i.cantidad, i.valor_unitario, i.divisa, i.nivel_asociacion, i.id_contenedor,
+               i.booking, i.semana, i.mes, i.anho, f.id AS factura_id, f.numero_factura, f.fecha, f.tipo,
+               p.nombre AS proveedor
+        FROM costos_factura_items i
+        JOIN costos_facturas f ON f.id = i.factura_id
+        LEFT JOIN costos_proveedores p ON p.nit = f.nit_proveedor
+        WHERE i.id IN (:ids)
+      `, { ids: [...sinAsig.keys()] });
+      const MOTIVO = {
+        contenedor: 'El contenedor no está en el listado',
+        booking: 'El booking no tiene contenedores en el listado',
+        semana: 'La semana no tiene contenedores en el listado',
+        mes: 'El mes no tiene contenedores en el listado',
+        'año': 'El año no tiene contenedores en el listado',
+      };
+      lineas = filas.map((l) => {
+        const a = sinAsig.get(l.id);
+        const asociado = { contenedor: l.id_contenedor, booking: l.booking, semana: l.semana, mes: l.mes, 'año': l.anho }[a.nivel];
+        return {
+          id: l.id,
+          factura_id: l.factura_id,
+          numero_factura: l.numero_factura,
+          fecha: ymd(l.fecha),
+          tipo: l.tipo,
+          proveedor: l.proveedor,
+          concepto: l.concepto,
+          cantidad: Number(l.cantidad) || 0,
+          valor_unitario: Number(l.valor_unitario) || 0,
+          divisa: l.divisa || 'COP',
+          nivel: a.nivel,
+          asociado: asociado || '',
+          motivo: a.restriccion
+            ? 'Ningún contenedor de su asociación cumple lo configurado para el ítem (clientes, tipos de caja, puerto/finca o inspección)'
+            : (MOTIVO[a.nivel] || 'La línea no tiene contenedor, booking, semana, mes ni año'),
+          total: r2(s * a.monto),
+          totalUsd: r2(s * a.montoUsd),
+        };
+      }).sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
+    }
+    return { sinAsignar: lineas, sinCajas };
+  }
+
+  // Detalle de un item (concepto) dentro de un cliente o tipo de caja del "Costo por caja": las
+  // lineas de factura de ese concepto y la parte de cada una que le toca a ese cliente/tipo de caja
+  // (mismo reparto: contenedores y luego cajas). signo: el que devolvio costoPorCaja.
+  async costoPorCajaDetalle({ grupo, nombre, concepto, signo, ...filtros } = {}) {
+    if (!grupo || !nombre || !concepto) throw boom.badRequest('Faltan grupo, nombre o concepto.');
+    const upper = (v) => String(v || '').trim().toUpperCase();
+    const clave = (cont, sem) => `${upper(cont)}|${upper(sem)}`;
+    const conceptoUp = upper(concepto);
+    const porCont = new Map(); // contenedor|semana -> Map(itemId -> { cop, usd, tipos })
+    await this.costoPorCliente(filtros, (c, cop, usd, it, restr) => {
+      if (upper(it?.concepto || 'Sin concepto') !== conceptoUp) return;
+      const k = clave(c.contenedor, c.semana);
+      if (!porCont.has(k)) porCont.set(k, new Map());
+      const m = porCont.get(k);
+      if (!m.has(it.id)) m.set(it.id, { cop: 0, usd: 0, tipos: restr?.tipos || null });
+      const r = m.get(it.id);
+      r.cop += cop; r.usd += usd;
+    });
+    if (!porCont.size) return { lineas: [] };
+
+    const cajas = await select(`
+      SELECT ct.contenedor, s.consecutivo AS semana, c.razon_social AS cliente, l.id_producto AS id_combo, co.nombre AS combo,
+             SUM(l.cajas_unidades) AS cajas
+      FROM Listados l
+      JOIN Contenedors ct ON ct.id = l.id_contenedor
+      LEFT JOIN Embarques e ON e.id = l.id_embarque
+      LEFT JOIN clientes c ON c.id = e.id_cliente
+      LEFT JOIN semanas s ON s.id = e.id_semana
+      LEFT JOIN combos co ON co.id = l.id_producto
+      -- Solo filas habilitadas: las deshabilitadas (p. ej. desvinculadas a un embarque N/A) no son el embarque real.
+      WHERE COALESCE(l.habilitado, 1) = 1
+      GROUP BY ct.contenedor, s.consecutivo, c.razon_social, l.id_producto, co.nombre
+    `);
+    const filasCont = new Map();
+    for (const f of cajas) {
+      const k = clave(f.contenedor, f.semana);
+      if (!porCont.has(k)) continue;
+      if (!filasCont.has(k)) filasCont.set(k, []);
+      filasCont.get(k).push({ ...f, cajas: Number(f.cajas) || 0 });
+    }
+    const nombreGrupo = (f) => (grupo === 'tipo' ? (f.combo || 'Sin tipo de caja') : (f.cliente || 'Sin cliente'));
+    const porItem = new Map(); // itemId -> { cop, usd, cajas, contenedores:Set }
+    for (const [k, items] of porCont) {
+      const filas = filasCont.get(k) || [];
+      const tot = filas.reduce((s, f) => s + f.cajas, 0);
+      if (!tot) continue;
+      for (const [id, v] of items) {
+        // Mismo reparto de costoPorCaja: si el item aplica a ciertos tipos de caja, solo entre esas cajas.
+        let elegibles = v.tipos ? filas.filter((f) => v.tipos.has(Number(f.id_combo))) : filas;
+        let base = elegibles.reduce((s, f) => s + f.cajas, 0);
+        if (!base) { elegibles = filas; base = tot; }
+        const cj = elegibles.filter((f) => nombreGrupo(f) === nombre).reduce((s, f) => s + f.cajas, 0);
+        if (!cj) continue;
+        const peso = cj / base;
+        if (!porItem.has(id)) porItem.set(id, { cop: 0, usd: 0, cajas: 0, contenedores: new Set() });
+        const r = porItem.get(id);
+        r.cop += v.cop * peso; r.usd += v.usd * peso; r.cajas += cj; r.contenedores.add(k.split('|')[0]);
+      }
+    }
+    if (!porItem.size) return { lineas: [] };
+
+    const lineas = await select(`
+      SELECT i.id, i.concepto, i.cantidad, i.valor_unitario, i.divisa, i.nivel_asociacion, i.id_contenedor,
+             i.booking, i.semana, i.mes, i.anho, f.id AS factura_id, f.numero_factura, f.fecha, f.tipo,
+             p.nombre AS proveedor
+      FROM costos_factura_items i
+      JOIN costos_facturas f ON f.id = i.factura_id
+      LEFT JOIN costos_proveedores p ON p.nit = f.nit_proveedor
+      WHERE i.id IN (:ids)
+    `, { ids: [...porItem.keys()] });
+    const s = Number(signo) === -1 ? -1 : 1;
+    const r2 = (n) => Math.round(n * 100) / 100;
+    return {
+      lineas: lineas.map((l) => {
+        const r = porItem.get(l.id);
+        const nivel = l.nivel_asociacion || nivelCalculado(l) || 'sin nivel';
+        const asociado = { contenedor: l.id_contenedor, booking: l.booking, semana: l.semana, mes: l.mes, 'año': l.anho }[nivel];
+        return {
+          id: l.id,
+          factura_id: l.factura_id,
+          numero_factura: l.numero_factura,
+          fecha: ymd(l.fecha),
+          tipo: l.tipo,
+          proveedor: l.proveedor,
+          concepto: l.concepto,
+          cantidad: Number(l.cantidad) || 0,
+          valor_unitario: Number(l.valor_unitario) || 0,
+          divisa: l.divisa || 'COP',
+          valor_linea: r2((Number(l.cantidad) || 0) * (Number(l.valor_unitario) || 0)),
+          nivel,
+          asociado: asociado || '',
+          contenedores: r.contenedores.size,
+          parte: r2(s * r.cop),
+          parteUsd: r2(s * r.usd),
+        };
+      }).sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)) || b.parteUsd - a.parteUsd),
+    };
   }
 
   // Seguimiento de cobros a terceros: cada fila es un item de factura marcado para cobrar.
@@ -996,6 +1436,19 @@ class CostosLogisticosService {
   }
 
   // De una lista de bookings devuelve los que NO tienen ningun contenedor asociado.
+  // Valores escritos como contenedor que no existen como contenedor pero si como booking (error comun
+  // al registrar facturas: el costo quedaria "Sin asignar").
+  async contenedoresQueSonBooking(valores = []) {
+    const unicos = [...new Set(valores.map((v) => String(v || '').trim().toUpperCase()).filter((v) => v && v !== 'N/A'))];
+    if (!unicos.length) return [];
+    const conts = await select('SELECT DISTINCT UPPER(TRIM(contenedor)) AS v FROM Contenedors WHERE UPPER(TRIM(contenedor)) IN (:unicos)', { unicos });
+    const existen = new Set(conts.map((f) => f.v));
+    const resto = unicos.filter((v) => !existen.has(v));
+    if (!resto.length) return [];
+    const books = await select('SELECT DISTINCT UPPER(TRIM(booking)) AS v FROM Embarques WHERE UPPER(TRIM(booking)) IN (:resto)', { resto });
+    return books.map((f) => f.v);
+  }
+
   async bookingsSinContenedor(bookings = []) {
     const unicos = [...new Set(bookings.map((b) => String(b || '').trim()).filter((b) => b && b !== 'N/A'))];
     if (!unicos.length) return [];
