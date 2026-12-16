@@ -112,9 +112,14 @@ router.get('/', jwt, async (req, res, next) => {
            LEFT JOIN ${T('productos')} pr ON pr.consecutivo = s.cons_producto
           WHERE ps.programacion_id IN (:ids) AND ps.activo = 1 ${articulos.length ? 'AND s.cons_producto IN (:articulos)' : ''} ORDER BY ps.id`, { ids, articulos }),
       q('SELECT id, programacion_id, url, nombre, subido_por, createdAt fecha FROM recepcion_puerto_fotos WHERE programacion_id IN (:ids) ORDER BY id', { ids }),
-      q('SELECT programacion_id, contenedor, cajas, contenedor_creado, recibido_por, observaciones, createdAt fecha FROM recepcion_puerto_recibos WHERE programacion_id IN (:ids)', { ids }),
+      q('SELECT programacion_id, producto, contenedor, cajas, contenedor_creado, recibido_por, observaciones, detalle, createdAt fecha FROM recepcion_puerto_recibos WHERE programacion_id IN (:ids) ORDER BY id', { ids }),
     ]) : [[], [], [], []];
-    const R = Object.fromEntries(recibos.map((r) => [r.programacion_id, r]));
+    const R = {};
+    recibos.forEach((r) => { (R[r.programacion_id] = R[r.programacion_id] || []).push(r); });
+    const reciboDe = (r) => ({
+      producto: r.producto, contenedor: r.contenedor, cajas: Number(r.cajas || 0), creado: Boolean(r.contenedor_creado), por: r.recibido_por,
+      fecha: r.fecha, observaciones: r.observaciones || '', detalle: (() => { try { return JSON.parse(r.detalle || '[]'); } catch { return []; } })(),
+    });
     const agrupar = (rows, key = 'id') => rows.reduce((a, r) => { (a[r[key]] = a[r[key]] || []).push(r); return a; }, {});
     const F = agrupar(frutas); const S = agrupar(seriales); const P = agrupar(fotos, 'programacion_id');
     res.json({
@@ -127,7 +132,8 @@ router.get('/', jwt, async (req, res, next) => {
         cajas: (F[l.id] || []).reduce((s, f) => s + Number(f.cajas || 0), 0),
         // Serial con la fecha y hora en que se registro (asigno) en el Programador.
         seriales: (S[l.id] || []).filter((s) => s.serial).map((s) => ({ serial: s.serial, producto: s.producto || '', registrado: s.registrado })),
-        recibo: R[l.id] ? { contenedor: R[l.id].contenedor, cajas: Number(R[l.id].cajas || 0), creado: Boolean(R[l.id].contenedor_creado), por: R[l.id].recibido_por, fecha: R[l.id].fecha, observaciones: R[l.id].observaciones || '' } : null,
+        // Recibos de la linea: por fruta (producto) o de la linea completa (producto null).
+        recibos: (R[l.id] || []).map(reciboDe),
         fotos: (P[l.id] || []).map((f) => ({ id: f.id, url: f.url, nombre: f.nombre, subido_por: f.subido_por, fecha: f.fecha })),
       })),
     });
@@ -259,6 +265,250 @@ router.get('/llenados/config', jwt, async (req, res, next) => {
   }
 });
 
+// Embarques para asignar el Booking a mano (ultimas 8 semanas), por booking, BL o semana.
+router.get('/embarques', jwt, async (req, res, next) => {
+  try {
+    const texto = String(req.query.q || '').trim();
+    if (texto.length < 2) return res.json({ embarques: [] });
+    // Solo embarques que tienen esa fruta en la Programacion de corte.
+    const productos = String(req.query.productos || '').split(',').map(Number).filter(Boolean);
+    const porFruta = productos.length
+      ? `AND EXISTS (SELECT 1 FROM programacion_corte pc WHERE pc.id_embarque = e.id AND pc.id_combo IN (:productos))`
+      : '';
+    const embarques = await q(
+      `SELECT e.id, COALESCE(NULLIF(e.booking, ''), e.bl) booking, s.consecutivo semana, de.destino, COALESCE(NULLIF(nv.cod, ''), nv.navieras) linea
+         FROM ${T('Embarque')} e
+         LEFT JOIN ${T('semanas')} s ON s.id = e.id_semana
+         LEFT JOIN ${T('Destino')} de ON de.id = e.id_destino
+         LEFT JOIN ${T('Naviera')} nv ON nv.id = e.id_naviera
+        WHERE (e.booking LIKE :like OR e.bl LIKE :like OR s.consecutivo LIKE :like)
+          AND COALESCE(s.fecha_fin, CURDATE()) >= DATE_SUB(CURDATE(), INTERVAL 8 WEEK) ${porFruta}
+        ORDER BY s.fecha_fin DESC, e.id DESC LIMIT 15`,
+      { like: `%${texto}%`, productos }
+    );
+    res.json({ embarques });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Fecha del ultimo registro de Contenedores Puerto (filtro predeterminado).
+router.get('/llenados/ultima-fecha', jwt, async (req, res, next) => {
+  try {
+    const [r] = await q(
+      `SELECT DATE_FORMAT(MAX(li.fecha), '%Y-%m-%d') fecha FROM ${T('Listado')} li
+         JOIN ${T('Contenedor')} c ON c.id = li.id_contenedor
+        WHERE li.habilitado = 1 AND li.id_producto IS NOT NULL AND c.contenedor IN (
+          SELECT contenedor FROM recepcion_puerto_recibos WHERE contenedor_creado = 1
+          UNION
+          SELECT contenedor FROM llenados_puerto WHERE estado = 'ok' AND JSON_EXTRACT(resultado, '$.contenedorCreado') = true)`
+    );
+    res.json({ fecha: r?.fecha || '' });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Frutas programadas en la Programacion de corte para la semana del contenedor. Si el contenedor no tiene
+// semana (Booking predeterminado), se usa la semana de la fecha de la linea.
+router.get('/llenados/frutas', jwt, async (req, res, next) => {
+  try {
+    const semana = String(req.query.semana || '').trim().toUpperCase();
+    const fecha = String(req.query.fecha || '').slice(0, 10);
+    let [s] = semana && semana !== 'S00-2000' ? await q(`SELECT id, consecutivo FROM ${T('semanas')} WHERE consecutivo = :semana`, { semana }) : [];
+    if (!s && /^\d{4}-\d{2}-\d{2}$/.test(fecha)) {
+      [s] = await q(`SELECT id, consecutivo FROM ${T('semanas')} WHERE :fecha BETWEEN fecha_inicio AND fecha_fin ORDER BY id DESC LIMIT 1`, { fecha });
+    }
+    if (!s) return res.json({ semana: '', frutas: [] });
+    const frutas = await q(
+      `SELECT DISTINCT co.id, co.nombre FROM programacion_corte pc
+         JOIN ${T('Embarque')} e ON e.id = pc.id_embarque
+         JOIN ${T('combos')} co ON co.id = pc.id_combo
+        WHERE e.id_semana = :id ORDER BY co.nombre`,
+      { id: s.id }
+    );
+    res.json({ semana: s.consecutivo, frutas });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Agrega una fruta al contenedor: linea nueva copiada de la mas reciente del contenedor.
+router.post('/llenados/producto', jwt, express.json(), async (req, res, next) => {
+  try {
+    const idContenedor = Number(req.body?.id_contenedor);
+    const idProducto = Number(req.body?.id_producto);
+    const cajas = Number(req.body?.cajas);
+    if (!idContenedor || !idProducto) throw boom.badRequest('Faltan el contenedor o la fruta.');
+    if (!Number.isInteger(cajas) || cajas <= 0) throw boom.badRequest('Indique las cajas.');
+    if (!(await db.combos.findByPk(idProducto, { attributes: ['id'] }))) throw boom.badRequest('La fruta no existe.');
+    const base = await db.Listado.findOne({ where: { id_contenedor: idContenedor, habilitado: true }, order: [['id', 'DESC']], raw: true });
+    if (!base) throw boom.notFound('El contenedor no tiene líneas.');
+    const { id: _i, createdAt: _c, updatedAt: _u, ...copia } = base; // eslint-disable-line no-unused-vars
+    const nueva = await db.Listado.create({
+      ...copia, id_producto: idProducto, cajas_unidades: cajas,
+      evidencia_cargada: false, evidencia_total_fotos: 0, evidencia_carpeta_url: null, evidencia_carpeta_id: null,
+    });
+    const ListadoService = require('../../services/logistica/listado.service');
+    await new ListadoService().registrarHistorialListado({
+      listado_id: nueva.id, accion: 'creado', usuario: req.user?.username, datosAnteriores: null, datosNuevos: nueva.toJSON(),
+    }).catch(() => {});
+    res.json({ ok: true, id: nueva.id });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Quita una fruta del contenedor (deshabilita sus lineas). El contenedor debe conservar al menos una fruta.
+router.post('/llenados/producto/quitar', jwt, express.json(), async (req, res, next) => {
+  try {
+    const ids = (Array.isArray(req.body?.ids) ? req.body.ids : []).map(Number).filter(Boolean);
+    if (!ids.length) throw boom.badRequest('Faltan las líneas.');
+    const lineas = await db.Listado.findAll({ where: { id: ids, habilitado: true }, raw: true });
+    if (!lineas.length) throw boom.notFound('No se encontraron las líneas.');
+    const contenedores = [...new Set(lineas.map((l) => l.id_contenedor))];
+    if (contenedores.length !== 1) throw boom.badRequest('Las líneas deben ser de un mismo contenedor.');
+    const restantes = await db.Listado.count({ where: { id_contenedor: contenedores[0], habilitado: true, id: { [require('sequelize').Op.notIn]: lineas.map((l) => l.id) } } });
+    if (!restantes) throw boom.badRequest('El contenedor debe conservar al menos una fruta.');
+    await db.Listado.update({ habilitado: false }, { where: { id: lineas.map((l) => l.id) } });
+    const ListadoService = require('../../services/logistica/listado.service');
+    const listadoService = new ListadoService();
+    for (const l of lineas) {
+      await listadoService.registrarHistorialListado({
+        listado_id: l.id, accion: 'eliminado', usuario: req.user?.username, datosAnteriores: l, datosNuevos: { ...l, habilitado: false },
+      }).catch(() => {});
+    }
+    res.json({ ok: true, lineas: lineas.length });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Cambia las cajas de una fruta del contenedor (Listado y su recibo de Recepcion Puerto). Si la fruta tiene
+// varias lineas, la diferencia se aplica a la ultima.
+router.put('/llenados/cajas', jwt, express.json(), async (req, res, next) => {
+  try {
+    const ids = (Array.isArray(req.body?.ids) ? req.body.ids : []).map(Number).filter(Boolean);
+    const total = Number(req.body?.cajas);
+    if (!ids.length) throw boom.badRequest('Faltan las líneas.');
+    if (!Number.isInteger(total) || total <= 0) throw boom.badRequest('Las cajas deben ser un número entero mayor que 0.');
+    const lineas = await db.Listado.findAll({ where: { id: ids, habilitado: true }, order: [['id', 'ASC']], raw: true });
+    if (!lineas.length) throw boom.notFound('No se encontraron las líneas.');
+    const ultima = lineas[lineas.length - 1];
+    const otras = lineas.slice(0, -1).reduce((s, l) => s + Number(l.cajas_unidades || 0), 0);
+    const nuevas = total - otras;
+    if (nuevas <= 0) throw boom.badRequest(`Esta fruta tiene varias líneas; el mínimo es ${otras + 1} cajas.`);
+    const transaction = await db.sequelize.transaction();
+    try {
+      await db.Listado.update({ cajas_unidades: nuevas }, { where: { id: ultima.id }, transaction });
+      // Recepcion Puerto: el recibo que creo esa linea (ids_listado[i] <-> detalle[i]) queda con las mismas cajas.
+      const recibos = await db.sequelize.query(
+        'SELECT id, ids_listado, detalle FROM recepcion_puerto_recibos WHERE JSON_CONTAINS(ids_listado, CAST(:id AS JSON))',
+        { replacements: { id: String(ultima.id) }, type: db.sequelize.QueryTypes.SELECT, transaction }
+      );
+      for (const r of recibos) {
+        const idsL = typeof r.ids_listado === 'string' ? JSON.parse(r.ids_listado) : (r.ids_listado || []);
+        const det = typeof r.detalle === 'string' ? JSON.parse(r.detalle || '[]') : (r.detalle || []);
+        const k = idsL.map(Number).indexOf(ultima.id);
+        if (k >= 0 && det[k]) det[k].cajas = nuevas;
+        else if (idsL.length === 1) det.splice(0, det.length, { ...(det[0] || { producto: ultima.id_producto }), cajas: nuevas });
+        const cajasRecibo = det.length ? det.reduce((s, d) => s + Number(d.cajas || 0), 0) : nuevas;
+        await db.sequelize.query('UPDATE recepcion_puerto_recibos SET detalle = :det, cajas = :cajas, updatedAt = NOW() WHERE id = :id',
+          { replacements: { det: JSON.stringify(det), cajas: cajasRecibo, id: r.id }, transaction });
+      }
+      await transaction.commit();
+    } catch (e) {
+      await transaction.rollback();
+      throw e;
+    }
+    const ListadoService = require('../../services/logistica/listado.service');
+    await new ListadoService().registrarHistorialListado({
+      listado_id: ultima.id, accion: 'editado', usuario: req.user?.username, datosAnteriores: ultima, datosNuevos: { ...ultima, cajas_unidades: nuevas },
+    }).catch(() => {});
+    res.json({ ok: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Cambia la fruta de lineas del Listado (las de una fruta de un contenedor).
+router.put('/llenados/producto', jwt, express.json(), async (req, res, next) => {
+  try {
+    const ids = (Array.isArray(req.body?.ids) ? req.body.ids : []).map(Number).filter(Boolean);
+    const idProducto = Number(req.body?.id_producto);
+    if (!ids.length || !idProducto) throw boom.badRequest('Faltan las líneas o la fruta.');
+    if (!(await db.combos.findByPk(idProducto, { attributes: ['id'] }))) throw boom.badRequest('La fruta no existe.');
+    const lineas = await db.Listado.findAll({ where: { id: ids, habilitado: true }, raw: true });
+    if (!lineas.length) throw boom.notFound('No se encontraron las líneas.');
+    await db.Listado.update({ id_producto: idProducto }, { where: { id: lineas.map((l) => l.id) } });
+    const ListadoService = require('../../services/logistica/listado.service');
+    const listadoService = new ListadoService();
+    for (const l of lineas) {
+      await listadoService.registrarHistorialListado({
+        listado_id: l.id, accion: 'editado', usuario: req.user?.username, datosAnteriores: l, datosNuevos: { ...l, id_producto: idProducto },
+      }).catch(() => {});
+    }
+    res.json({ ok: true, lineas: lineas.length });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Corrige el codigo de un contenedor (formato ABCD1234567, sin repetir otro existente).
+router.put('/llenados/contenedor', jwt, express.json(), async (req, res, next) => {
+  try {
+    const id = Number(req.body?.id_contenedor);
+    const codigo = String(req.body?.contenedor || '').trim().toUpperCase();
+    if (!id) throw boom.badRequest('Falta el contenedor.');
+    if (!FORMATO_CONTENEDOR.test(codigo)) throw boom.badRequest('El contenedor debe tener el formato ABCD1234567 (4 letras y 7 números).');
+    const [actual] = await q(`SELECT id, contenedor FROM ${T('Contenedor')} WHERE id = :id`, { id });
+    if (!actual) throw boom.notFound('El contenedor no existe.');
+    if (actual.contenedor === codigo) return res.json({ ok: true });
+    const [otro] = await q(`SELECT id FROM ${T('Contenedor')} WHERE contenedor = :codigo AND id <> :id AND COALESCE(habilitado, 1) = 1 LIMIT 1`, { codigo, id });
+    if (otro) throw boom.conflict(`Ya existe el contenedor ${codigo}.`);
+    const transaction = await db.sequelize.transaction();
+    try {
+      await db.sequelize.query(`UPDATE ${T('Contenedor')} SET contenedor = :codigo, updatedAt = NOW() WHERE id = :id`, { replacements: { codigo, id }, transaction });
+      await db.sequelize.query('UPDATE recepcion_puerto_recibos SET contenedor = :codigo WHERE id_contenedor = :id', { replacements: { codigo, id }, transaction });
+      await transaction.commit();
+    } catch (e) {
+      await transaction.rollback();
+      throw e;
+    }
+    res.json({ ok: true, anterior: actual.contenedor, contenedor: codigo });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Asigna (o quita) el Booking de todas las lineas de un contenedor.
+router.put('/llenados/booking', jwt, express.json(), async (req, res, next) => {
+  try {
+    const idContenedor = Number(req.body?.id_contenedor);
+    let idEmbarque = req.body?.id_embarque ? Number(req.body.id_embarque) : null;
+    if (!idContenedor) throw boom.badRequest('Falta el contenedor.');
+    if (idEmbarque && !(await db.Embarque.findByPk(idEmbarque, { attributes: ['id'] }))) throw boom.badRequest('El Booking no existe.');
+    if (!idEmbarque) {
+      const pred = await db.Embarque.findOne({ where: { booking: 'N/A' }, attributes: ['id'], raw: true });
+      idEmbarque = pred?.id || null;
+    }
+    const lineas = await db.Listado.findAll({ where: { id_contenedor: idContenedor, habilitado: true }, raw: true });
+    if (!lineas.length) throw boom.notFound('El contenedor no tiene líneas.');
+    await db.Listado.update({ id_embarque: idEmbarque }, { where: { id: lineas.map((l) => l.id) } });
+    const [c] = await q(`SELECT contenedor FROM ${T('Contenedor')} WHERE id = :id`, { id: idContenedor });
+    const ListadoService = require('../../services/logistica/listado.service');
+    const listadoService = new ListadoService();
+    for (const l of lineas) {
+      await listadoService.registrarHistorialListado({
+        listado_id: l.id, accion: 'editado', usuario: req.user?.username, datosAnteriores: l, datosNuevos: { ...l, id_embarque: idEmbarque }, contenedorCodigo: c?.contenedor,
+      }).catch(() => {});
+    }
+    res.json({ ok: true, lineas: lineas.length });
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.put('/llenados/config', jwt, checkConfigLlenados, express.json(), async (req, res, next) => {
   try {
     const articulos = [...new Set((Array.isArray(req.body?.articulos) ? req.body.articulos : []).map((x) => String(x).trim()).filter(Boolean))];
@@ -280,23 +530,26 @@ router.get('/llenados', jwt, async (req, res, next) => {
     const f = (k) => String(req.query[k] || '').trim().slice(0, 40);
     const semana = f('semana'); const booking = f('booking').toUpperCase(); const contenedor = f('contenedor').toUpperCase();
     const producto = f('producto'); const desde = f('fecha_inicial').slice(0, 10); const hasta = f('fecha_final').slice(0, 10);
-    if (!semana && !desde && !hasta && !booking && !contenedor) return res.json({ lineas: [] });
+    // Sin filtros: todos (predeterminados primero, luego los mas recientes; limite de lineas abajo).
     const where = [];
-    if (semana) where.push('s.consecutivo = :semana');
+    // El Booking predeterminado (N/A, sin semana) siempre acompana a la semana filtrada.
+    if (semana) where.push("(s.consecutivo = :semana OR (e.id IS NULL OR e.booking = 'N/A'))");
     if (desde) where.push('li.fecha >= :desde');
     if (hasta) where.push('li.fecha <= :hasta');
     if (booking) where.push('(e.booking LIKE :booking OR e.bl LIKE :booking)');
     if (contenedor) where.push('c.contenedor LIKE :contenedor');
     if (producto) where.push('co.nombre LIKE :producto');
     const lineas = await q(
-      `SELECT li.id, li.fecha, s.consecutivo semana, COALESCE(NULLIF(e.booking, ''), e.bl) booking, c.id id_contenedor, c.contenedor,
-              a.nombre llenado, li.id_producto, co.nombre producto, li.cajas_unidades cajas, ${SQL_CAPACIDAD} capacidad,
-              li.evidencia_cargada, li.evidencia_total_fotos, li.evidencia_carpeta_url
+      `SELECT li.id, li.fecha, s.consecutivo semana, COALESCE(NULLIF(e.booking, ''), e.bl) booking, (e.id IS NULL OR e.booking = 'N/A') predeterminado, c.id id_contenedor, c.contenedor,
+              a.nombre llenado, de.destino, COALESCE(NULLIF(nv.cod, ''), nv.navieras) linea, li.id_producto, co.nombre producto, li.cajas_unidades cajas, ${SQL_CAPACIDAD} capacidad,
+              li.evidencia_cargada, li.evidencia_total_fotos, li.evidencia_carpeta_url, li.evidencia_carpeta_id
          FROM ${T('Listado')} li
          JOIN ${T('Contenedor')} c ON c.id = li.id_contenedor
          LEFT JOIN ${T('Embarque')} e ON e.id = li.id_embarque
          LEFT JOIN ${T('semanas')} s ON s.id = e.id_semana
          LEFT JOIN ${T('almacenes')} a ON a.id = li.id_lugar_de_llenado
+         LEFT JOIN ${T('Destino')} de ON de.id = e.id_destino
+         LEFT JOIN ${T('Naviera')} nv ON nv.id = e.id_naviera
          LEFT JOIN ${T('combos')} co ON co.id = li.id_producto
         WHERE li.habilitado = 1 AND COALESCE(c.habilitado, 1) = 1 AND li.id_producto IS NOT NULL
           AND c.contenedor IN (
@@ -304,7 +557,7 @@ router.get('/llenados', jwt, async (req, res, next) => {
             UNION
             SELECT contenedor FROM llenados_puerto WHERE estado = 'ok' AND JSON_EXTRACT(resultado, '$.contenedorCreado') = true)
           ${where.length ? `AND ${where.join(' AND ')}` : ''}
-        ORDER BY c.id DESC, li.id LIMIT 1000`,
+        ORDER BY (e.id IS NULL OR e.booking = 'N/A') DESC, c.id DESC, li.id LIMIT 1000`,
       { semana, desde, hasta, booking: `%${booking}%`, contenedor: `%${contenedor}%`, producto: `%${producto}%` }
     );
     const idsC = [...new Set(lineas.map((l) => l.id_contenedor))];
@@ -322,16 +575,26 @@ router.get('/llenados', jwt, async (req, res, next) => {
     // Cajas recepcionadas en Recepcion Puerto por linea del Listado (cada recibo guarda sus lineas en el
     // mismo orden que sus frutas; los recibos sin detalle dejaron una sola linea con todas sus cajas).
     const recibidas = {};
+    const fincas = {}; // finca de origen (ruta del Programador) de cada linea recibida
     const codigosC = [...new Set(lineas.map((l) => l.contenedor))];
     if (codigosC.length) {
       const parse = (s, d) => { try { return JSON.parse(s); } catch { return d; } };
-      const recibos = await q('SELECT cajas, ids_listado, detalle FROM recepcion_puerto_recibos WHERE contenedor IN (:codigosC)', { codigosC });
+      const recibos = await q(
+        `SELECT rc.cajas, rc.ids_listado, rc.detalle, uo.ubicacion finca
+           FROM recepcion_puerto_recibos rc
+           LEFT JOIN ${T('programacion')} p ON p.id = rc.programacion_id
+           LEFT JOIN ${T('rutas')} ru ON ru.id = p.ruta_id
+           LEFT JOIN ${T('ubicaciones')} uo ON uo.id = ru.ubicacion1
+          WHERE rc.contenedor IN (:codigosC)`,
+        { codigosC }
+      );
       recibos.forEach((rc) => {
         const idsL = parse(rc.ids_listado, []);
         const det = parse(rc.detalle || 'null', null);
         idsL.forEach((idL, i) => {
           const cajas = Array.isArray(det) ? Number(det[i]?.cajas || 0) : (idsL.length === 1 ? Number(rc.cajas || 0) : 0);
           recibidas[idL] = (recibidas[idL] || 0) + cajas;
+          if (rc.finca) (fincas[idL] = fincas[idL] || new Set()).add(rc.finca);
         });
       });
     }
@@ -343,6 +606,7 @@ router.get('/llenados', jwt, async (req, res, next) => {
         cajas: Number(l.cajas || 0),
         capacidad: Number(l.capacidad) > 0 ? Number(l.capacidad) : null,
         recepcionado: recibidas[l.id] ?? null,
+        finca_origen: fincas[l.id] ? [...fincas[l.id]].join(', ') : null,
         evidencia_cargada: Boolean(l.evidencia_cargada),
         evidencia_total_fotos: Number(l.evidencia_total_fotos || 0),
         rechazos: R[l.id_contenedor] || [],
@@ -358,20 +622,22 @@ router.get('/llenados', jwt, async (req, res, next) => {
 router.get('/mis-contenedores', jwt, async (req, res, next) => {
   try {
     const semana = String(req.query.semana || '').trim().toUpperCase();
+    // Del dia: lineas del Programador con la misma fecha que la que se esta recibiendo.
+    const fecha = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.fecha || '')) ? String(req.query.fecha) : '';
     const propios = await q(
       `SELECT DISTINCT r.contenedor FROM recepcion_puerto_recibos r
          JOIN ${T('programacion')} p ON p.id = r.programacion_id
-        WHERE r.contenedor_creado = 1 AND r.recibido_por = :u ${semana ? 'AND UPPER(TRIM(p.semana)) = :semana' : ''}`,
-      { u: req.user?.username || '', semana }
+        WHERE r.contenedor_creado = 1 AND r.recibido_por = :u ${semana ? 'AND UPPER(TRIM(p.semana)) = :semana' : ''} ${fecha ? 'AND DATE(p.fecha) = :fecha' : ''}`,
+      { u: req.user?.username || '', semana, fecha }
     );
     const lista = await resumenContenedores(propios.map((x) => x.contenedor));
-    res.json({ contenedores: semana ? lista.filter((c) => !c.semana || c.semana.toUpperCase() === semana) : lista });
+    res.json({ contenedores: semana ? lista.filter((c) => !c.semana || c.booking === 'N/A' || c.semana.toUpperCase() === semana) : lista });
   } catch (error) {
     next(error);
   }
 });
 
-// Busqueda dinamica de contenedores (por contenedor, booking o semana), minimo 3 caracteres.
+// Busqueda dinamica de contenedores (por contenedor, booking o semana) de las ultimas 5 semanas, minimo 3 caracteres.
 router.get('/buscar-contenedores', jwt, async (req, res, next) => {
   try {
     const texto = String(req.query.q || '').trim().toUpperCase().slice(0, 30);
@@ -385,6 +651,7 @@ router.get('/buscar-contenedores', jwt, async (req, res, next) => {
          LEFT JOIN ${T('semanas')} s ON s.id = e.id_semana
         WHERE li.habilitado = 1 AND COALESCE(c.habilitado, 1) = 1
           AND (c.contenedor LIKE :like OR e.booking LIKE :like OR e.bl LIKE :like OR s.consecutivo LIKE :like)
+          AND (CASE WHEN (e.id IS NULL OR e.booking = 'N/A') THEN li.fecha ELSE s.fecha_fin END) >= DATE_SUB(CURDATE(), INTERVAL 5 WEEK)
         GROUP BY c.contenedor ORDER BY ult DESC LIMIT 15`,
       { like }
     );
@@ -433,8 +700,21 @@ router.post('/:id/recibir', jwt, express.json(), async (req, res, next) => {
 
     const [linea] = await q(`SELECT p.id, p.fecha, p.semana, p.bl FROM ${T('programacion')} p WHERE p.id = :id`, { id: req.params.id });
     if (!linea) throw boom.notFound('La línea no existe.');
-    const [ya] = await q('SELECT contenedor FROM recepcion_puerto_recibos WHERE programacion_id = :id', { id: linea.id });
-    if (ya) throw boom.conflict(`Esta línea ya se recibió en el contenedor ${ya.contenedor}.`);
+    // Recepcion por fruta (body.producto) o de la linea completa.
+    const fruta = req.body?.producto ? Number(req.body.producto) : null;
+    // Una fruta se puede recibir en varias partes (saldo pendiente) hasta completar lo programado.
+    let pendiente = null;
+    if (fruta) {
+      const [completa] = await q('SELECT contenedor FROM recepcion_puerto_recibos WHERE programacion_id = :id AND producto IS NULL LIMIT 1', { id: linea.id });
+      if (completa) throw boom.conflict(`Esta línea ya se recibió completa en el contenedor ${completa.contenedor}.`);
+      const [prog] = await q(`SELECT SUM(cantidad) cajas FROM ${T('productos_viajes')} WHERE programacion_id = :id AND producto_id = :fruta AND COALESCE(activo, 1) = 1`, { id: linea.id, fruta });
+      const [rec] = await q('SELECT COALESCE(SUM(cajas), 0) cajas FROM recepcion_puerto_recibos WHERE programacion_id = :id AND producto = :fruta', { id: linea.id, fruta });
+      pendiente = Number(prog?.cajas || 0) - Number(rec?.cajas || 0);
+      if (pendiente <= 0) throw boom.conflict('Esta fruta ya se recibió completa.');
+    } else {
+      const [ya] = await q('SELECT contenedor FROM recepcion_puerto_recibos WHERE programacion_id = :id LIMIT 1', { id: linea.id });
+      if (ya) throw boom.conflict(`Esta línea ya se recibió en el contenedor ${ya.contenedor}.`);
+    }
 
     const codigo = String(req.body?.contenedor || '').trim().toUpperCase().replace(/\s+/g, '');
     if (!codigo) throw boom.badRequest('Falta el contenedor.');
@@ -442,14 +722,11 @@ router.post('/:id/recibir', jwt, express.json(), async (req, res, next) => {
       .map((p) => ({ producto: Number(p.producto), cajas: Math.round(Number(p.cajas)) }))
       .filter((p) => p.producto && p.cajas > 0);
     if (!productos.length) throw boom.badRequest('Indique las cajas recibidas.');
-    if (!linea.bl) throw boom.badRequest('La línea no tiene Booking.');
+    if (fruta && productos.some((p) => p.producto !== fruta)) throw boom.badRequest('Solo se pueden recibir cajas de la fruta elegida.');
+    if (pendiente != null && productos.reduce((s, p) => s + p.cajas, 0) > pendiente) throw boom.badRequest(`Solo quedan ${pendiente} cajas pendientes por recibir de esta fruta.`);
     const fecha = String(req.body?.fecha || '').slice(0, 10) || new Date().toISOString().slice(0, 10);
-
-    const semanaFila = await db.semanas.findOne({ where: { consecutivo: linea.semana }, attributes: ['id'], raw: true });
-    if (!semanaFila) throw boom.badRequest(`La semana ${linea.semana} no existe.`);
-    const { Op } = require('sequelize');
-    const embarque = await db.Embarque.findOne({ where: { id_semana: semanaFila.id, [Op.or]: [{ bl: linea.bl }, { booking: linea.bl }] }, attributes: ['id'], raw: true });
-    if (!embarque) throw boom.badRequest(`El Booking ${linea.bl} no existe en la semana ${linea.semana}.`);
+    // El Booking no se asigna al recibir: el contenedor conserva el suyo (uno nuevo queda con el predeterminado)
+    // y se asigna a mano desde Contenedores Puerto.
     const lugar = await db.almacenes.findOne({ where: { consecutivo: LUGAR_PUERTO }, attributes: ['id'], raw: true });
     if (!lugar) throw boom.badRequest('No existe el almacén PORT (Puerto).');
 
@@ -492,7 +769,7 @@ router.post('/:id/recibir', jwt, express.json(), async (req, res, next) => {
       const b = (await db.Listado.findByPk(base.id, { transaction })).toJSON();
       let vacia = !b.id_producto || !Number(b.cajas_unidades);
       for (const p of productos) {
-        const cambios = { fecha, id_embarque: embarque.id, id_contenedor: b.id_contenedor, id_lugar_de_llenado: lugar.id, id_producto: p.producto, cajas_unidades: p.cajas, habilitado: true };
+        const cambios = { fecha, id_contenedor: b.id_contenedor, id_lugar_de_llenado: lugar.id, id_producto: p.producto, cajas_unidades: p.cajas, habilitado: true };
         if (vacia) {
           await db.Listado.update(cambios, { where: { id: b.id }, transaction });
           ids.push(b.id);
@@ -506,9 +783,9 @@ router.post('/:id/recibir', jwt, express.json(), async (req, res, next) => {
         }
       }
       await db.sequelize.query(
-        `INSERT INTO recepcion_puerto_recibos (programacion_id, contenedor, id_contenedor, ids_listado, cajas, contenedor_creado, recibido_por, observaciones, detalle, createdAt, updatedAt)
-         VALUES (:id, :c, :idc, :ids, :cajas, :creado, :u, :obs, :det, NOW(), NOW())`,
-        { replacements: { id: linea.id, c: codigo, idc: b.id_contenedor, ids: JSON.stringify(ids), cajas: productos.reduce((s, p) => s + p.cajas, 0), creado, u: user.username, obs: String(req.body?.observaciones || '').trim().slice(0, 1000) || null, det: JSON.stringify(productos) }, transaction }
+        `INSERT INTO recepcion_puerto_recibos (programacion_id, producto, contenedor, id_contenedor, ids_listado, cajas, contenedor_creado, recibido_por, observaciones, detalle, createdAt, updatedAt)
+         VALUES (:id, :fruta, :c, :idc, :ids, :cajas, :creado, :u, :obs, :det, NOW(), NOW())`,
+        { replacements: { id: linea.id, fruta, c: codigo, idc: b.id_contenedor, ids: JSON.stringify(ids), cajas: productos.reduce((s, p) => s + p.cajas, 0), creado, u: user.username, obs: String(req.body?.observaciones || '').trim().slice(0, 1000) || null, det: JSON.stringify(productos) }, transaction }
       );
       await transaction.commit();
     } catch (e) {
