@@ -88,6 +88,15 @@ router.post("/vuce", passport.authenticate("jwt", { session: false }), async (re
   }
 });
 
+// Cajas del dia por fruta: Programacion de Corte vs Programador (VUCE).
+router.post("/vuce/comparar", passport.authenticate("jwt", { session: false }), async (req, res, next) => {
+  try {
+    res.json(await vuceService.compararCajas(req.body || {}, req.user));
+  } catch (error) {
+    next(error);
+  }
+});
+
 // Usuarios con correo, para elegir quienes reciben la alerta de cambio de placa/conductor (VUCE).
 router.get("/vuce/usuarios", passport.authenticate("jwt", { session: false }), async (req, res, next) => {
   try {

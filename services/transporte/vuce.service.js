@@ -134,9 +134,9 @@ class VuceService {
             naviera: texto(emb?.Naviera?.navieras),
             buque: texto(emb?.Buque?.buque),
             semana: texto(emb?.semana?.consecutivo || p.semana),
-            lugar: emb ? 'Puerto' : '',
-            sae: texto(gdPuerto.get(emb?.id)?.sae || emb?.sae),
-            anuncio: texto(gdPuerto.get(emb?.id)?.anuncio || emb?.anuncio),
+            lugar: 'Puerto',
+            sae: texto(gdPuerto.get(emb?.id)?.sae || emb?.sae_original),
+            anuncio: texto(gdPuerto.get(emb?.id)?.anuncio || emb?.anuncio_original),
             fecha_embarque: (emb && fechaPorEmbarque.get(emb.id)) || '',
             cajas: peso?.cajas || 0,
             peso_neto: peso ? Math.round(peso.neto * 100) / 100 : null,
@@ -188,7 +188,8 @@ class VuceService {
       serialesPorContenedor.get(sr.id_contenedor).push(texto(sr.serial));
     });
 
-    // SAE/anuncio: el de la linea del Listado (id_sae) o, si no tiene, el del embarque.
+    // SAE/anuncio: el de la linea en Gestion Documental, luego el del Listado (id_sae) y por ultimo el original del embarque
+    // (embarque.sae junta las SAE de Finca y Puerto, por eso no se usa).
     const idsSae = [...new Set(listados.map((l) => l.id_sae).filter(Boolean))];
     const saePorId = new Map();
     if (idsSae.length) {
@@ -248,8 +249,8 @@ class VuceService {
         const g = grupos.get(clave);
         const saeLinea = saePorId.get(l.id_sae);
         const gd = gdLinea.get(`${l.id_embarque}|Finca`);
-        const sae = texto(gd?.sae || saeLinea?.sae || emb?.sae);
-        const anuncio = texto(gd?.anuncio || saeLinea?.anuncio || emb?.anuncio);
+        const sae = texto(gd?.sae || saeLinea?.sae || emb?.sae_original);
+        const anuncio = texto(gd?.anuncio || saeLinea?.anuncio || emb?.anuncio_original);
         sae.split(/[,;]/).map(texto).filter(Boolean).forEach((x) => g.saes.add(x));
         anuncio.split(/[,;]/).map(texto).filter(Boolean).forEach((x) => g.anuncios.add(x));
         if (emb?.Buque?.buque) g.buques.add(texto(emb.Buque.buque));
@@ -284,6 +285,73 @@ class VuceService {
     }
     filas.sort((a, b) => a.contenedor.localeCompare(b.contenedor) || a.semana.localeCompare(b.semana) || a.lugar.localeCompare(b.lugar));
     return { vista, fecha, filas };
+  }
+
+  // Compara por fruta las cajas de la Programacion de Corte del dia (Finca o Puerto segun la vista,
+  // con los procesos de empaque configurados en el modulo "Proforma") contra las cajas del Programador
+  // (productos de los viajes del dia en los movimientos configurados para esa vista).
+  async compararCajas(body = {}, user = null) {
+    const fecha = texto(body.fecha);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) throw boom.badRequest('Fecha invalida (AAAA-MM-DD).');
+    const puerto = body.vista === 'sin_contenedor';
+    const movimientos = (Array.isArray(body.movimientos) ? body.movimientos : []).map(Number).filter(Boolean);
+    const T = (m) => db[m].getTableName();
+    const sel = (sql, replacements) => db.sequelize.query(sql, { replacements, type: db.Sequelize.QueryTypes.SELECT });
+
+    const conf = await db.configuracion.findOne({ where: { modulo: 'Proforma' } });
+    let procesosPuerto = ['Puerto'];
+    try {
+      const d = typeof conf?.detalles === 'string' ? JSON.parse(conf.detalles) : (conf?.detalles || {});
+      if (Array.isArray(d.procesosPuerto)) procesosPuerto = d.procesosPuerto.map(texto).filter(Boolean);
+    } catch { /* configuracion invalida: la de por defecto */ }
+    const esPuerto = procesosPuerto.length ? 'COALESCE(TRIM(pc.proceso_empaque), \'\') IN (:procesos)' : '1 = 0';
+    const corte = await sel(
+      `SELECT TRIM(pc.booking) booking, TRIM(pc.finca) finca, pc.id_combo id, SUM(pc.cajas) cajas FROM ${T('programacionCorte')} pc
+        WHERE pc.fecha = :fecha AND ${puerto ? esPuerto : `NOT (${esPuerto})`}
+        GROUP BY TRIM(pc.booking), TRIM(pc.finca), pc.id_combo`,
+      { fecha, procesos: procesosPuerto.length ? procesosPuerto : [''] }
+    );
+
+    // Programador: booking = BL del viaje; finca = la ubicacion de la ruta que no es el Puerto.
+    const vehiculoWhere = await this.programaciones.getTransportadoraWhere({}, user);
+    const filtroVeh = Object.keys(vehiculoWhere || {}).length
+      ? await db.vehiculo.findAll({ where: vehiculoWhere, attributes: ['id'], raw: true }).then((v) => v.map((x) => String(x.id)))
+      : null;
+    const prog = await sel(
+      `SELECT TRIM(p.bl) booking, p.vehiculo_id,
+              CASE WHEN UPPER(COALESCE(u2.cod, '')) = 'PORT' OR UPPER(COALESCE(u2.ubicacion, '')) = 'PUERTO' THEN u1.ubicacion ELSE u2.ubicacion END finca,
+              pv.producto_id id, SUM(pv.cantidad) cajas
+         FROM ${T('programacion')} p
+         JOIN ${T('productos_viajes')} pv ON pv.programacion_id = p.id AND COALESCE(pv.activo, 1) = 1
+         LEFT JOIN ${T('rutas')} r ON r.id = p.ruta_id
+         LEFT JOIN ${T('ubicaciones')} u1 ON u1.id = r.ubicacion1
+         LEFT JOIN ${T('ubicaciones')} u2 ON u2.id = r.ubicacion2
+        WHERE p.fecha >= :fecha AND p.fecha < :sig AND COALESCE(p.eliminado, 0) = 0
+          ${movimientos.length ? 'AND p.movimiento_id IN (:movimientos)' : ''}
+        GROUP BY TRIM(p.bl), p.vehiculo_id, finca, pv.producto_id`,
+      { fecha, sig: siguienteDia(fecha), movimientos: movimientos.length ? movimientos : [0] }
+    );
+
+    const norm = (v) => texto(v).toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const filas = new Map();
+    const fila = (booking, finca, id) => {
+      const k = `${norm(booking)}|${norm(finca)}|${id || ''}`;
+      if (!filas.has(k)) filas.set(k, { booking: texto(booking), finca: texto(finca), id_combo: id, corte: 0, programador: 0 });
+      return filas.get(k);
+    };
+    corte.forEach((c) => { fila(c.booking, c.finca, String(c.id || '')).corte += Number(c.cajas) || 0; });
+    prog.filter((x) => !filtroVeh || filtroVeh.includes(String(x.vehiculo_id)))
+      .forEach((x) => { fila(x.booking, x.finca, String(x.id || '')).programador += Number(x.cajas) || 0; });
+    const ids = [...new Set([...filas.values()].map((f) => f.id_combo).filter(Boolean))];
+    const nombres = new Map();
+    if (ids.length) {
+      (await db.combos.findAll({ where: { id: { [Op.in]: ids } }, attributes: ['id', 'nombre'], raw: true }))
+        .forEach((c) => nombres.set(String(c.id), texto(c.nombre)));
+    }
+    const lista = [...filas.values()]
+      .map((f) => ({ booking: f.booking, finca: f.finca, producto: nombres.get(String(f.id_combo)) || 'Sin producto', corte: f.corte, programador: f.programador, diferencia: f.programador - f.corte }))
+      .sort((a, b) => a.booking.localeCompare(b.booking) || a.finca.localeCompare(b.finca) || a.producto.localeCompare(b.producto));
+    return { fecha, lugar: puerto ? 'Puerto' : 'Finca', filas: lista };
   }
 
   nombreMovimiento(p) {
