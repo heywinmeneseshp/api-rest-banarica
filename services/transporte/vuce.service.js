@@ -164,7 +164,7 @@ class VuceService {
       include: [
         { model: db.Contenedor, required: true, where: { [Op.or]: [{ habilitado: true }, { habilitado: null }] } },
         { model: db.combos, required: false },
-        { model: db.almacenes, as: 'almacen', required: false, attributes: ['consecutivo'] },
+        { model: db.almacenes, as: 'almacen', required: false, attributes: ['consecutivo', 'nombre'] },
         {
           model: db.Embarque,
           required: false,
@@ -244,10 +244,11 @@ class VuceService {
         const lugar = lugarDe(l);
         const clave = `${codigo}|${naviera}|${semana}|${lugar}`;
         if (!grupos.has(clave)) {
-          grupos.set(clave, { naviera, semana, lugar, saes: new Set(), anuncios: new Set(), buques: new Set(), bookings: new Set(), fecha: '', neto: 0, bruto: 0, cajas: 0 });
+          grupos.set(clave, { naviera, semana, lugar, almacenes: new Set(), saes: new Set(), anuncios: new Set(), buques: new Set(), bookings: new Set(), fecha: '', neto: 0, bruto: 0, cajas: 0 });
         }
         const g = grupos.get(clave);
         const saeLinea = saePorId.get(l.id_sae);
+        if (l.almacen?.nombre) g.almacenes.add(texto(l.almacen.nombre));
         const gd = gdLinea.get(`${l.id_embarque}|Finca`);
         const sae = texto(gd?.sae || saeLinea?.sae || emb?.sae_original);
         const anuncio = texto(gd?.anuncio || saeLinea?.anuncio || emb?.anuncio_original);
@@ -269,6 +270,7 @@ class VuceService {
           naviera: g.naviera,
           semana: g.semana,
           lugar: g.lugar,
+          lugar_llenado: [...g.almacenes].join(', '),
           sae: [...g.saes].join(', '),
           anuncio: [...g.anuncios].join(', '),
           buque: [...g.buques].join(', '),
@@ -431,13 +433,14 @@ class VuceService {
     return resultado;
   }
 
-  filaBase({ clave, contenedor, lugar = '', sae = '', anuncio = '', naviera = '', semana = '', buque = '', booking = '', fecha_embarque = '', cajas = 0,
+  filaBase({ clave, contenedor, lugar = '', lugar_llenado = '', sae = '', anuncio = '', naviera = '', semana = '', buque = '', booking = '', fecha_embarque = '', cajas = 0,
     peso_neto = null, peso_bruto = null, placas = [], sellos = [], movimiento = '', nota = '' }) {
     const ultima = placas[placas.length - 1] || {};
     return {
       clave,
       contenedor,
       lugar,
+      lugar_llenado,
       sae,
       anuncio,
       naviera,
