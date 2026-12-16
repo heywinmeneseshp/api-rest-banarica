@@ -98,6 +98,20 @@ class VuceService {
         });
         ult.forEach((r) => fechaPorEmbarque.set(r.id_embarque, fechaISO(r.ultima)));
       }
+      // Lugar de llenado: la ubicacion de la ruta que no es el Puerto (la finca de donde sale la fruta).
+      const fincaPorProg = new Map();
+      if (rows.length) {
+        const T = (m) => db[m].getTableName();
+        (await db.sequelize.query(
+          `SELECT p.id, CASE WHEN UPPER(COALESCE(u2.cod, '')) = 'PORT' OR UPPER(COALESCE(u2.ubicacion, '')) = 'PUERTO' THEN u1.ubicacion ELSE u2.ubicacion END finca
+             FROM ${T('programacion')} p
+             LEFT JOIN ${T('rutas')} r ON r.id = p.ruta_id
+             LEFT JOIN ${T('ubicaciones')} u1 ON u1.id = r.ubicacion1
+             LEFT JOIN ${T('ubicaciones')} u2 ON u2.id = r.ubicacion2
+            WHERE p.id IN (:ids)`,
+          { replacements: { ids: rows.map((p) => p.id) }, type: db.Sequelize.QueryTypes.SELECT }
+        )).forEach((x) => fincaPorProg.set(x.id, texto(x.finca)));
+      }
       // Peso: productos del viaje en el Programador (cajas x peso del producto).
       const pvs = await db.productos_viajes.findAll({
         where: { programacion_id: { [Op.in]: rows.map((p) => String(p.id)) }, [Op.or]: [{ activo: true }, { activo: null }] },
@@ -135,6 +149,7 @@ class VuceService {
             buque: texto(emb?.Buque?.buque),
             semana: texto(emb?.semana?.consecutivo || p.semana),
             lugar: 'Puerto',
+            lugar_llenado: fincaPorProg.get(p.id) || '',
             sae: texto(gdPuerto.get(emb?.id)?.sae || emb?.sae_original),
             anuncio: texto(gdPuerto.get(emb?.id)?.anuncio || emb?.anuncio_original),
             fecha_embarque: (emb && fechaPorEmbarque.get(emb.id)) || '',
