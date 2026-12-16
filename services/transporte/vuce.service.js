@@ -81,6 +81,13 @@ class VuceService {
       }) : [];
       const embPorBooking = new Map();
       embarques.forEach((e) => embPorBooking.set(texto(e.booking), e)); // gana el mas reciente
+      // SAE/anuncio de la linea Puerto del embarque en Gestion Documental.
+      const gdPuerto = new Map();
+      if (embarques.length) {
+        (await db.sequelize.query('SELECT fila_clave, sae, anuncio FROM gd_lineas WHERE fila_clave IN (:claves)',
+          { replacements: { claves: embarques.map((e) => `${e.id}|Puerto`) }, type: db.Sequelize.QueryTypes.SELECT }))
+          .forEach((x) => gdPuerto.set(Number(String(x.fila_clave).split('|')[0]), x));
+      }
       const fechaPorEmbarque = new Map();
       if (embarques.length) {
         const ult = await db.Listado.findAll({
@@ -127,8 +134,9 @@ class VuceService {
             naviera: texto(emb?.Naviera?.navieras),
             buque: texto(emb?.Buque?.buque),
             semana: texto(emb?.semana?.consecutivo || p.semana),
-            sae: texto(emb?.sae),
-            anuncio: texto(emb?.anuncio),
+            lugar: emb ? 'Puerto' : '',
+            sae: texto(gdPuerto.get(emb?.id)?.sae || emb?.sae),
+            anuncio: texto(gdPuerto.get(emb?.id)?.anuncio || emb?.anuncio),
             fecha_embarque: (emb && fechaPorEmbarque.get(emb.id)) || '',
             cajas: peso?.cajas || 0,
             peso_neto: peso ? Math.round(peso.neto * 100) / 100 : null,
@@ -192,7 +200,8 @@ class VuceService {
     // linea en Gestion Documental (embarque + lugar), que tiene prioridad.
     const lugarDe = (l) => (texto(l.almacen?.consecutivo).toUpperCase() === 'PORT' ? 'Puerto' : 'Finca');
     const gdLinea = new Map();
-    const clavesGd = [...new Set(listados.filter((l) => l.id_embarque).map((l) => `${l.id_embarque}|${lugarDe(l)}`))];
+    // Vista contenedores: SAE/anuncio de la linea Finca del embarque en Gestion Documental.
+    const clavesGd = [...new Set(listados.filter((l) => l.id_embarque).map((l) => `${l.id_embarque}|Finca`))];
     if (clavesGd.length) {
       (await db.sequelize.query('SELECT fila_clave, sae, anuncio FROM gd_lineas WHERE fila_clave IN (:claves)',
         { replacements: { claves: clavesGd }, type: db.Sequelize.QueryTypes.SELECT }))
@@ -238,7 +247,7 @@ class VuceService {
         }
         const g = grupos.get(clave);
         const saeLinea = saePorId.get(l.id_sae);
-        const gd = gdLinea.get(`${l.id_embarque}|${lugar}`);
+        const gd = gdLinea.get(`${l.id_embarque}|Finca`);
         const sae = texto(gd?.sae || saeLinea?.sae || emb?.sae);
         const anuncio = texto(gd?.anuncio || saeLinea?.anuncio || emb?.anuncio);
         sae.split(/[,;]/).map(texto).filter(Boolean).forEach((x) => g.saes.add(x));
