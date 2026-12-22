@@ -7,7 +7,8 @@ const db = require('../models');
 const { checkPermisoBoton, normalizeRole, ROLES } = require('../middlewares/auth.handler');
 
 // PQRS: cualquier usuario envia y ve las suyas; con el permiso «pqr_responder» se ven todas, se
-// responden y se cambia el estado. Quien la envio puede seguir escribiendo mientras no este Cerrada.
+// responden y se cambia el estado. Quien la envio y los usuarios en copia la ven y escriben mientras no este Cerrada.
+// Los usuarios en copia los pone quien la envia (al crearla o despues) o quien la gestiona.
 // Soportes (PDF/imagen) en Drive: carpeta del modulo de configuracion «PQRS» (detalles.carpeta) o,
 // si no hay, la de soportes de Gestion Documental; subcarpeta «PQRS <id>».
 const router = express.Router();
@@ -63,7 +64,7 @@ async function guardarAdjuntos(files, pqrId, mensajeId, username) {
   }
 }
 
-const SELECT = `SELECT p.id, p.tipo, p.asunto, p.descripcion, p.username, p.estado, p.respondido_por, p.fecha_respuesta, p.createdAt, p.updatedAt,
+const SELECT = `SELECT p.id, p.tipo, p.asunto, p.descripcion, p.username, p.estado, p.actualizado_por, p.respondido_por, p.fecha_respuesta, p.createdAt, p.updatedAt,
                        ${nombreUsuario('u')} nombre, ${nombreUsuario('r')} respondido_nombre,
                        (SELECT COUNT(*) FROM pqr_mensajes m WHERE m.pqr_id = p.id) mensajes,
                        (SELECT COUNT(*) FROM pqr_adjuntos a WHERE a.pqr_id = p.id) adjuntos
@@ -71,13 +72,55 @@ const SELECT = `SELECT p.id, p.tipo, p.asunto, p.descripcion, p.username, p.esta
                   LEFT JOIN usuarios u ON u.username = p.username
                   LEFT JOIN usuarios r ON r.username = p.respondido_por`;
 
+async function copiasDe(id) {
+  return q(`SELECT c.username, ${nombreUsuario('u')} nombre FROM pqr_copias c LEFT JOIN usuarios u ON u.username = c.username
+             WHERE c.pqr_id = :id ORDER BY c.id`, { id });
+}
+
+// Usuarios existentes (sin repetir, sin el dueño) de una lista recibida como JSON o arreglo.
+async function usuariosValidos(lista, excluir) {
+  let v = lista;
+  if (typeof v === 'string') { try { v = JSON.parse(v); } catch { v = []; } }
+  const nombres = [...new Set((Array.isArray(v) ? v : []).map((x) => String(x || '').trim()).filter((x) => x && x !== excluir))].slice(0, 20);
+  if (!nombres.length) return [];
+  const ok = await q('SELECT username FROM usuarios WHERE username IN (:nombres)', { nombres });
+  return ok.map((x) => x.username);
+}
+
 async function cargarPqr(id, user) {
   const [p] = await q(`${SELECT} WHERE p.id = :id`, { id });
   if (!p) throw boom.notFound('La PQRS no existe.');
   const gestor = await puedeResponder(user);
-  if (!gestor && p.username !== user?.username) throw boom.forbidden('No puede ver esta PQRS.');
-  return { p, gestor };
+  const copias = await copiasDe(p.id);
+  const enCopia = copias.some((c) => c.username === user?.username);
+  const duenio = p.username === user?.username;
+  if (!gestor && !duenio && !enCopia) throw boom.forbidden('No puede ver esta PQRS.');
+  return { p, gestor, copias, enCopia, duenio };
 }
+
+// Novedades: PQRS visibles para el usuario con un cambio de otra persona despues de la ultima vez que la abrio.
+const marcarCambio = (id, u) => q('UPDATE pqrs SET actualizado_por = :u, updatedAt = NOW() WHERE id = :id', { id, u }, db.sequelize.QueryTypes.UPDATE);
+const condicionNovedad = `p.actualizado_por <> :u AND NOT EXISTS (SELECT 1 FROM pqr_vistas v WHERE v.pqr_id = p.id AND v.username = :u AND v.visto_en >= p.updatedAt)`;
+const condicionPropias = '(p.username = :u OR EXISTS (SELECT 1 FROM pqr_copias c WHERE c.pqr_id = p.id AND c.username = :u))';
+
+router.get('/novedades', jwt, async (req, res, next) => {
+  try {
+    const gestor = await puedeResponder(req.user);
+    const [r] = await q(`SELECT COUNT(*) n FROM pqrs p WHERE ${condicionNovedad}${gestor ? '' : ` AND ${condicionPropias}`}`, { u: req.user?.username || '' });
+    res.json({ total: Number(r?.n || 0) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Usuarios para poner en copia.
+router.get('/usuarios', jwt, async (req, res, next) => {
+  try {
+    res.json(await q(`SELECT u.username, ${nombreUsuario('u')} nombre FROM usuarios u WHERE COALESCE(u.isBlock, 0) = 0 ORDER BY nombre, u.username`));
+  } catch (error) {
+    next(error);
+  }
+});
 
 // Listado: «todas» solo con permiso; sin el, las propias.
 router.get('/', jwt, async (req, res, next) => {
@@ -86,10 +129,14 @@ router.get('/', jwt, async (req, res, next) => {
     const todas = gestor && req.query.todas !== '0';
     const filtros = [];
     const rep = {};
-    if (!todas) { filtros.push('p.username = :u'); rep.u = req.user?.username || ''; }
+    // Propias: las que envio y en las que esta en copia.
+    if (!todas) {
+      filtros.push(condicionPropias);
+    }
+    rep.u = req.user?.username || '';
     if (ESTADOS.includes(req.query.estado)) { filtros.push('p.estado = :estado'); rep.estado = req.query.estado; }
     if (TIPOS.includes(req.query.tipo)) { filtros.push('p.tipo = :tipo'); rep.tipo = req.query.tipo; }
-    const filas = await q(`${SELECT} ${filtros.length ? `WHERE ${filtros.join(' AND ')}` : ''} ORDER BY p.id DESC LIMIT 500`, rep);
+    const filas = await q(`SELECT x.*, (${condicionNovedad.replace(/p\./g, 'x.')}) nueva FROM (${SELECT} ${filtros.length ? `WHERE ${filtros.join(' AND ')}` : ''} ORDER BY p.id DESC LIMIT 500) x ORDER BY x.id DESC`, rep);
     res.json({ puedeResponder: gestor, filas });
   } catch (error) {
     next(error);
@@ -99,17 +146,23 @@ router.get('/', jwt, async (req, res, next) => {
 // Detalle con la conversacion y los soportes.
 router.get('/:id', jwt, async (req, res, next) => {
   try {
-    const { p, gestor } = await cargarPqr(Number(req.params.id), req.user);
+    const { p, gestor, copias, duenio } = await cargarPqr(Number(req.params.id), req.user);
+    const seguidores = new Set([p.username, ...copias.map((c) => c.username)]);
+    await q(`INSERT INTO pqr_vistas (pqr_id, username, visto_en, createdAt, updatedAt) VALUES (:id, :u, NOW(), NOW(), NOW())
+             ON DUPLICATE KEY UPDATE visto_en = NOW(), updatedAt = NOW()`, { id: p.id, u: req.user?.username || '' }, db.sequelize.QueryTypes.INSERT);
     const mensajes = await q(`SELECT m.id, m.username, m.mensaje, m.createdAt, ${nombreUsuario('u')} nombre
                                 FROM pqr_mensajes m LEFT JOIN usuarios u ON u.username = m.username
                                WHERE m.pqr_id = :id ORDER BY m.id`, { id: p.id });
     const adjuntos = await q('SELECT id, mensaje_id, url, nombre, subido_por, createdAt FROM pqr_adjuntos WHERE pqr_id = :id ORDER BY id', { id: p.id });
     res.json({
       ...p,
-      mensajes: mensajes.map((m) => ({ ...m, gestor: m.username !== p.username })),
+      mensajes: mensajes.map((m) => ({ ...m, gestor: !seguidores.has(m.username), copia: m.username !== p.username && seguidores.has(m.username) })),
       adjuntos,
+      copias,
       puedeResponder: gestor,
       puedeEscribir: gestor || p.estado !== 'Cerrada',
+      // Copias: las cambia quien la gestiona o quien la envio (mientras no este cerrada).
+      puedeCopiar: gestor || (duenio && p.estado !== 'Cerrada'),
     });
   } catch (error) {
     next(error);
@@ -124,9 +177,13 @@ router.post('/', jwt, subir, async (req, res, next) => {
     if (!tipo) throw boom.badRequest('Elija el tipo de PQRS.');
     if (!asunto || !descripcion) throw boom.badRequest('Escriba el asunto y la descripción.');
     if (req.files?.length && !(await carpetaDrive())) throw boom.badRequest('No hay carpeta de Drive configurada para los soportes de PQRS.');
-    const [id] = await q('INSERT INTO pqrs (tipo, asunto, descripcion, username, estado, createdAt, updatedAt) VALUES (:tipo, :asunto, :descripcion, :u, \'Abierta\', NOW(), NOW())',
+    const [id] = await q('INSERT INTO pqrs (tipo, asunto, descripcion, username, estado, actualizado_por, createdAt, updatedAt) VALUES (:tipo, :asunto, :descripcion, :u, \'Abierta\', :u, NOW(), NOW())',
       { tipo, asunto, descripcion, u: req.user?.username || '' }, db.sequelize.QueryTypes.INSERT);
     await guardarAdjuntos(req.files, id, null, req.user?.username || null);
+    for (const u of await usuariosValidos(req.body?.copias, req.user?.username)) {
+      await q('INSERT IGNORE INTO pqr_copias (pqr_id, username, agregado_por, createdAt, updatedAt) VALUES (:id, :u, :por, NOW(), NOW())',
+        { id, u, por: req.user?.username || null }, db.sequelize.QueryTypes.INSERT);
+    }
     const [fila] = await q(`${SELECT} WHERE p.id = :id`, { id });
     res.status(201).json(fila);
   } catch (error) {
@@ -137,7 +194,7 @@ router.post('/', jwt, subir, async (req, res, next) => {
 // Mensaje (y soportes): quien tiene el permiso siempre; quien la envio, mientras no este Cerrada.
 router.post('/:id/mensajes', jwt, subir, async (req, res, next) => {
   try {
-    const { p, gestor } = await cargarPqr(Number(req.params.id), req.user);
+    const { p, gestor, copias } = await cargarPqr(Number(req.params.id), req.user);
     if (!gestor && p.estado === 'Cerrada') throw boom.forbidden('La PQRS está cerrada: ya no se puede responder.');
     const mensaje = texto(req.body?.mensaje, 5000);
     if (!mensaje && !req.files?.length) throw boom.badRequest('Escriba un mensaje o adjunte un soporte.');
@@ -146,15 +203,37 @@ router.post('/:id/mensajes', jwt, subir, async (req, res, next) => {
     const [mid] = await q('INSERT INTO pqr_mensajes (pqr_id, username, mensaje, createdAt, updatedAt) VALUES (:p, :u, :m, NOW(), NOW())',
       { p: p.id, u, m: mensaje || null }, db.sequelize.QueryTypes.INSERT);
     await guardarAdjuntos(req.files, p.id, mid, u);
-    if (u !== p.username) {
+    if (u !== p.username && !copias.some((c) => c.username === u)) {
       // Respuesta de quien gestiona: queda como ultima respuesta y la PQRS pasa a «En proceso» si estaba Abierta.
-      await q(`UPDATE pqrs SET respondido_por = :u, fecha_respuesta = NOW(),
+      await q(`UPDATE pqrs SET respondido_por = :u, fecha_respuesta = NOW(), actualizado_por = :u,
                  estado = CASE WHEN estado = 'Abierta' THEN 'En proceso' ELSE estado END, updatedAt = NOW() WHERE id = :id`,
       { u, id: p.id }, db.sequelize.QueryTypes.UPDATE);
     } else {
-      await q('UPDATE pqrs SET updatedAt = NOW() WHERE id = :id', { id: p.id }, db.sequelize.QueryTypes.UPDATE);
+      await marcarCambio(p.id, u);
     }
     res.status(201).json({ id: mid });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Usuarios en copia: reemplaza la lista. Quien la gestiona, o quien la envio mientras no este cerrada.
+router.put('/:id/copias', jwt, express.json(), async (req, res, next) => {
+  try {
+    const { p, gestor, duenio } = await cargarPqr(Number(req.params.id), req.user);
+    if (!gestor && !(duenio && p.estado !== 'Cerrada')) throw boom.forbidden('No puede cambiar los usuarios en copia de esta PQRS.');
+    const nuevos = await usuariosValidos(req.body?.usernames, p.username);
+    await db.sequelize.transaction(async (transaction) => {
+      const op = (sql, replacements, type) => db.sequelize.query(sql, { replacements, type, transaction });
+      if (nuevos.length) await op('DELETE FROM pqr_copias WHERE pqr_id = :id AND username NOT IN (:nuevos)', { id: p.id, nuevos }, db.sequelize.QueryTypes.DELETE);
+      else await op('DELETE FROM pqr_copias WHERE pqr_id = :id', { id: p.id }, db.sequelize.QueryTypes.DELETE);
+      for (const u of nuevos) {
+        await op('INSERT IGNORE INTO pqr_copias (pqr_id, username, agregado_por, createdAt, updatedAt) VALUES (:id, :u, :por, NOW(), NOW())',
+          { id: p.id, u, por: req.user?.username || null }, db.sequelize.QueryTypes.INSERT);
+      }
+    });
+    await marcarCambio(p.id, req.user?.username || '');
+    res.json(await copiasDe(p.id));
   } catch (error) {
     next(error);
   }
@@ -165,7 +244,7 @@ router.put('/:id', jwt, checkPermisoBoton(PERMISO), async (req, res, next) => {
   try {
     const id = Number(req.params.id);
     if (!ESTADOS.includes(req.body?.estado)) throw boom.badRequest('Estado inválido.');
-    const r = await q('UPDATE pqrs SET estado = :e, updatedAt = NOW() WHERE id = :id', { id, e: req.body.estado }, db.sequelize.QueryTypes.UPDATE);
+    const r = await q('UPDATE pqrs SET estado = :e, actualizado_por = :u, updatedAt = NOW() WHERE id = :id', { id, e: req.body.estado, u: req.user?.username || '' }, db.sequelize.QueryTypes.UPDATE);
     const [fila] = await q(`${SELECT} WHERE p.id = :id`, { id });
     if (!fila) throw boom.notFound('La PQRS no existe.');
     res.json(fila || r);
