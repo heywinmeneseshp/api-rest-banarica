@@ -1,0 +1,177 @@
+const express = require('express');
+const passport = require('passport');
+const boom = require('@hapi/boom');
+const multer = require('multer');
+const path = require('path');
+const db = require('../models');
+const { checkPermisoBoton, normalizeRole, ROLES } = require('../middlewares/auth.handler');
+
+// PQR: cualquier usuario envia y ve las suyas; con el permiso «pqr_responder» se ven todas, se
+// responden y se cambia el estado. Quien la envio puede seguir escribiendo mientras no este Cerrada.
+// Soportes (PDF/imagen) en Drive: carpeta del modulo de configuracion «PQR» (detalles.carpeta) o,
+// si no hay, la de soportes de Gestion Documental; subcarpeta «PQR <id>».
+const router = express.Router();
+const jwt = passport.authenticate('jwt', { session: false });
+const PERMISO = 'pqr_responder';
+const TIPOS = ['Peticion', 'Queja', 'Reclamo', 'Sugerencia'];
+const ESTADOS = ['Abierta', 'En proceso', 'Cerrada'];
+const q = (sql, replacements, type = db.sequelize.QueryTypes.SELECT) => db.sequelize.query(sql, { replacements, type });
+const texto = (v, max) => String(v ?? '').trim().slice(0, max);
+const nombreUsuario = (a) => `TRIM(CONCAT(COALESCE(${a}.nombre, ''), ' ', COALESCE(${a}.apellido, '')))`;
+
+const subir = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024, files: 5 },
+  fileFilter: (req, file, cb) => (/\.(pdf|jpe?g|png|webp|heic|heif|docx?|xlsx?)$/i.test(file.originalname || '')
+    ? cb(null, true)
+    : cb(boom.badRequest('Los soportes deben ser PDF, imagen, Word o Excel.'))),
+}).array('archivos', 5);
+
+async function puedeResponder(user) {
+  if (normalizeRole(user?.id_rol) === ROLES.SUPER_ADMIN) return true;
+  const fila = await db.configuracion.findOne({ where: { modulo: user?.username } });
+  try {
+    const botones = JSON.parse(fila?.detalles || '{}').botones || [];
+    return Array.isArray(botones) && botones.includes(PERMISO);
+  } catch {
+    return false;
+  }
+}
+
+async function carpetaDrive() {
+  const leer = async (modulo, campo) => {
+    const [c] = await q(`SELECT detalles FROM ${db.configuracion.getTableName()} WHERE modulo = :m`, { m: modulo }).catch(() => []);
+    try { return String(JSON.parse(c?.detalles || '{}')[campo] || '').trim(); } catch { return ''; }
+  };
+  const c = (await leer('PQR', 'carpeta')) || (await leer('Proforma', 'carpetaSoportes'));
+  return c.replace(/^.*\/folders\/([^/?#]+).*$/, '$1');
+}
+
+async function guardarAdjuntos(files, pqrId, mensajeId, username) {
+  if (!files?.length) return;
+  const carpeta = await carpetaDrive();
+  if (!carpeta) throw boom.badRequest('No hay carpeta de Drive configurada para los soportes de PQR.');
+  const { subirArchivoASubcarpeta } = require('../services/googleDrive/cargueFotos');
+  for (const [i, f] of files.entries()) {
+    const base = path.basename(f.originalname || `soporte${i + 1}`).replace(/[\\/:*?"<>|']/g, '').trim();
+    const subido = await subirArchivoASubcarpeta({
+      buffer: f.buffer, mimetype: f.mimetype, nombre: `PQR ${pqrId} - ${base}`, carpetaPadreId: carpeta, subcarpeta: `PQR ${pqrId}`,
+    });
+    await q(`INSERT INTO pqr_adjuntos (pqr_id, mensaje_id, drive_id, url, nombre, subido_por, createdAt, updatedAt)
+             VALUES (:p, :m, :d, :url, :n, :u, NOW(), NOW())`,
+    { p: pqrId, m: mensajeId, d: subido?.id || null, url: subido?.webViewLink || subido?.url || null, n: base, u: username }, db.sequelize.QueryTypes.INSERT);
+  }
+}
+
+const SELECT = `SELECT p.id, p.tipo, p.asunto, p.descripcion, p.username, p.estado, p.respondido_por, p.fecha_respuesta, p.createdAt, p.updatedAt,
+                       ${nombreUsuario('u')} nombre, ${nombreUsuario('r')} respondido_nombre,
+                       (SELECT COUNT(*) FROM pqr_mensajes m WHERE m.pqr_id = p.id) mensajes,
+                       (SELECT COUNT(*) FROM pqr_adjuntos a WHERE a.pqr_id = p.id) adjuntos
+                  FROM pqrs p
+                  LEFT JOIN usuarios u ON u.username = p.username
+                  LEFT JOIN usuarios r ON r.username = p.respondido_por`;
+
+async function cargarPqr(id, user) {
+  const [p] = await q(`${SELECT} WHERE p.id = :id`, { id });
+  if (!p) throw boom.notFound('La PQR no existe.');
+  const gestor = await puedeResponder(user);
+  if (!gestor && p.username !== user?.username) throw boom.forbidden('No puede ver esta PQR.');
+  return { p, gestor };
+}
+
+// Listado: «todas» solo con permiso; sin el, las propias.
+router.get('/', jwt, async (req, res, next) => {
+  try {
+    const gestor = await puedeResponder(req.user);
+    const todas = gestor && req.query.todas !== '0';
+    const filtros = [];
+    const rep = {};
+    if (!todas) { filtros.push('p.username = :u'); rep.u = req.user?.username || ''; }
+    if (ESTADOS.includes(req.query.estado)) { filtros.push('p.estado = :estado'); rep.estado = req.query.estado; }
+    if (TIPOS.includes(req.query.tipo)) { filtros.push('p.tipo = :tipo'); rep.tipo = req.query.tipo; }
+    const filas = await q(`${SELECT} ${filtros.length ? `WHERE ${filtros.join(' AND ')}` : ''} ORDER BY p.id DESC LIMIT 500`, rep);
+    res.json({ puedeResponder: gestor, filas });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Detalle con la conversacion y los soportes.
+router.get('/:id', jwt, async (req, res, next) => {
+  try {
+    const { p, gestor } = await cargarPqr(Number(req.params.id), req.user);
+    const mensajes = await q(`SELECT m.id, m.username, m.mensaje, m.createdAt, ${nombreUsuario('u')} nombre
+                                FROM pqr_mensajes m LEFT JOIN usuarios u ON u.username = m.username
+                               WHERE m.pqr_id = :id ORDER BY m.id`, { id: p.id });
+    const adjuntos = await q('SELECT id, mensaje_id, url, nombre, subido_por, createdAt FROM pqr_adjuntos WHERE pqr_id = :id ORDER BY id', { id: p.id });
+    res.json({
+      ...p,
+      mensajes: mensajes.map((m) => ({ ...m, gestor: m.username !== p.username })),
+      adjuntos,
+      puedeResponder: gestor,
+      puedeEscribir: gestor || p.estado !== 'Cerrada',
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/', jwt, subir, async (req, res, next) => {
+  try {
+    const tipo = TIPOS.includes(req.body?.tipo) ? req.body.tipo : null;
+    const asunto = texto(req.body?.asunto, 150);
+    const descripcion = texto(req.body?.descripcion, 5000);
+    if (!tipo) throw boom.badRequest('Elija el tipo de PQR.');
+    if (!asunto || !descripcion) throw boom.badRequest('Escriba el asunto y la descripción.');
+    if (req.files?.length && !(await carpetaDrive())) throw boom.badRequest('No hay carpeta de Drive configurada para los soportes de PQR.');
+    const [id] = await q('INSERT INTO pqrs (tipo, asunto, descripcion, username, estado, createdAt, updatedAt) VALUES (:tipo, :asunto, :descripcion, :u, \'Abierta\', NOW(), NOW())',
+      { tipo, asunto, descripcion, u: req.user?.username || '' }, db.sequelize.QueryTypes.INSERT);
+    await guardarAdjuntos(req.files, id, null, req.user?.username || null);
+    const [fila] = await q(`${SELECT} WHERE p.id = :id`, { id });
+    res.status(201).json(fila);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Mensaje (y soportes): quien tiene el permiso siempre; quien la envio, mientras no este Cerrada.
+router.post('/:id/mensajes', jwt, subir, async (req, res, next) => {
+  try {
+    const { p, gestor } = await cargarPqr(Number(req.params.id), req.user);
+    if (!gestor && p.estado === 'Cerrada') throw boom.forbidden('La PQR está cerrada: ya no se puede responder.');
+    const mensaje = texto(req.body?.mensaje, 5000);
+    if (!mensaje && !req.files?.length) throw boom.badRequest('Escriba un mensaje o adjunte un soporte.');
+    if (req.files?.length && !(await carpetaDrive())) throw boom.badRequest('No hay carpeta de Drive configurada para los soportes de PQR.');
+    const u = req.user?.username || '';
+    const [mid] = await q('INSERT INTO pqr_mensajes (pqr_id, username, mensaje, createdAt, updatedAt) VALUES (:p, :u, :m, NOW(), NOW())',
+      { p: p.id, u, m: mensaje || null }, db.sequelize.QueryTypes.INSERT);
+    await guardarAdjuntos(req.files, p.id, mid, u);
+    if (u !== p.username) {
+      // Respuesta de quien gestiona: queda como ultima respuesta y la PQR pasa a «En proceso» si estaba Abierta.
+      await q(`UPDATE pqrs SET respondido_por = :u, fecha_respuesta = NOW(),
+                 estado = CASE WHEN estado = 'Abierta' THEN 'En proceso' ELSE estado END, updatedAt = NOW() WHERE id = :id`,
+      { u, id: p.id }, db.sequelize.QueryTypes.UPDATE);
+    } else {
+      await q('UPDATE pqrs SET updatedAt = NOW() WHERE id = :id', { id: p.id }, db.sequelize.QueryTypes.UPDATE);
+    }
+    res.status(201).json({ id: mid });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Cambiar estado: solo con permiso.
+router.put('/:id', jwt, checkPermisoBoton(PERMISO), async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    if (!ESTADOS.includes(req.body?.estado)) throw boom.badRequest('Estado inválido.');
+    const r = await q('UPDATE pqrs SET estado = :e, updatedAt = NOW() WHERE id = :id', { id, e: req.body.estado }, db.sequelize.QueryTypes.UPDATE);
+    const [fila] = await q(`${SELECT} WHERE p.id = :id`, { id });
+    if (!fila) throw boom.notFound('La PQR no existe.');
+    res.json(fila || r);
+  } catch (error) {
+    next(error);
+  }
+});
+
+module.exports = router;

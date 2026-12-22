@@ -1232,6 +1232,30 @@ class SeguridadService {
     }
   }
 
+  // Bloquea una segunda inspeccion lleno con el mismo contenedor, fecha y hora de inicio (las rechazadas
+  // no cuentan). Bloquea la fila del contenedor para que dos envios simultaneos no pasen a la vez.
+  async validarInspeccionNoDuplicada(formulario, transaction) {
+    await db.Contenedor.findByPk(formulario.consecutivo, { transaction, lock: transaction.LOCK.UPDATE });
+    const previas = await db.Inspeccion.findAll({
+      where: {
+        id_contenedor: formulario.consecutivo,
+        fecha_inspeccion: new Date(formulario.fecha), // Date: igual que al guardar (UTC)
+        hora_inicio: formulario.hora_inicio,
+        [Op.or]: [{ zona: null }, { zona: { [Op.ne]: 'Inspeccion vacio' } }],
+      },
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+    for (const previa of previas) {
+      const consecutivo = this.getInspectionMovementReference(previa);
+      const movimiento = consecutivo
+        ? await db.movimientos.findOne({ where: { consecutivo }, transaction })
+        : null;
+      if (String(movimiento?.respuesta || '').toLowerCase().includes('rechazada')) continue;
+      throw boom.conflict(`Este contenedor ya tiene una inspección con la misma fecha y hora de inicio${consecutivo ? ` (${consecutivo})` : ''}. No se registró de nuevo.`);
+    }
+  }
+
   async inspeccionAntinarcoticos(body, user) {
     const { formulario, rechazos } = body;
 
@@ -1256,6 +1280,8 @@ class SeguridadService {
     const resolvedUserId = user?.id || await this.resolveUserId(formulario?.id_usuario, transaction);
 
     try {
+      if (formulario.hora_inicio) await this.validarInspeccionNoDuplicada(formulario, transaction);
+
       const inspeccion = await db.Inspeccion.create(
         {
           id_contenedor: formulario.consecutivo,
