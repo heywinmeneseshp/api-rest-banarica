@@ -212,6 +212,23 @@ router.post('/columnas', jwt, checkPermisoBoton('proforma_columnas'), async (req
   }
 });
 
+// Orden de las columnas personalizadas: ids en el orden en que se muestran.
+router.put('/columnas/orden', jwt, checkPermisoBoton('proforma_columnas'), async (req, res, next) => {
+  try {
+    const ids = (Array.isArray(req.body?.ids) ? req.body.ids : []).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (!ids.length) throw boom.badRequest('Indique el orden de las columnas.');
+    await db.sequelize.transaction(async (transaction) => {
+      for (const [i, id] of ids.entries()) {
+        await db.sequelize.query('UPDATE gd_columnas SET orden = :orden, updatedAt = NOW() WHERE id = :id',
+          { replacements: { orden: i + 1, id }, type: db.sequelize.QueryTypes.UPDATE, transaction });
+      }
+    });
+    res.json(await q('SELECT id, titulo, tipo, orden FROM gd_columnas ORDER BY orden, id'));
+  } catch (error) {
+    next(error);
+  }
+});
+
 // Editar columna: titulo y tipo. El tipo solo cambia si la columna aun no tiene valores.
 router.patch('/columnas/:id', jwt, checkPermisoBoton('proforma_columnas'), async (req, res, next) => {
   try {
@@ -480,6 +497,105 @@ router.delete('/columnas/:id/soporte/:soporteId', jwt, checkCargueSoportes, asyn
         { id: s.columna_id, clave: s.fila_clave, u: req.user?.username || null }, db.sequelize.QueryTypes.UPDATE);
     }
     res.json({ valor: lista.length ? '1' : null, soportes: lista });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Proforma (PDF generado en el navegador) guardada en Drive: carpeta de soportes / «<semana> - Proformas».
+// Si la linea ya tenia su proforma en Drive, se reemplaza el contenido del mismo archivo (mismo enlace).
+const subirProformaPdf = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => (file.mimetype === 'application/pdf' ? cb(null, true) : cb(boom.badRequest('La proforma debe ser PDF.'))),
+});
+
+router.post('/drive/estado', jwt, express.json(), async (req, res, next) => {
+  try {
+    const claves = (Array.isArray(req.body?.claves) ? req.body.claves : []).map((c) => String(c).trim()).filter(Boolean).slice(0, 2000);
+    if (!claves.length) return res.json({});
+    const filas = await q('SELECT fila_clave, url, nombre, guardado_por, updatedAt FROM gd_proformas_drive WHERE fila_clave IN (:claves)', { claves });
+    res.json(Object.fromEntries(filas.map((f) => [f.fila_clave, { url: f.url, nombre: f.nombre, guardado_por: f.guardado_por, fecha: f.updatedAt }])));
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/drive', jwt, checkCargueSoportes, subirProformaPdf.single('archivo'), async (req, res, next) => {
+  try {
+    const clave = String(req.body?.clave || '').trim();
+    if (!clave) throw boom.badRequest('Falta la línea de la proforma.');
+    if (!req.file?.buffer?.length) throw boom.badRequest('Falta el PDF de la proforma.');
+    const limpio = (s) => String(s || '').replace(/[\\/:*?"<>|']/g, '').replace(/\s+/g, ' ').trim();
+    const nombre = `${limpio(req.body?.nombre) || 'Factura proforma'}.pdf`;
+    const usuario = req.user?.username || null;
+    const { subirArchivoASubcarpeta, actualizarArchivoDrive } = require('../../services/googleDrive/cargueFotos');
+    const [previo] = await q('SELECT drive_id FROM gd_proformas_drive WHERE fila_clave = :clave', { clave });
+    let subido = null;
+    if (previo?.drive_id) {
+      // Si el archivo anterior ya no existe en Drive, se sube uno nuevo.
+      subido = await actualizarArchivoDrive({ id: previo.drive_id, buffer: req.file.buffer, mimetype: 'application/pdf', nombre }).catch(() => null);
+    }
+    if (!subido) {
+      const [conf] = await q(`SELECT detalles FROM ${db.configuracion.getTableName()} WHERE modulo = 'Proforma'`).catch(() => []);
+      let carpeta = '';
+      try { carpeta = JSON.parse(conf?.detalles || '{}').carpetaSoportes || ''; } catch { carpeta = ''; }
+      carpeta = String(carpeta).trim().replace(/^.*\/folders\/([^/?#]+).*$/, '$1');
+      if (!carpeta) throw boom.badRequest('Configure la carpeta de Drive para los soportes (⚙ Configuración de la proforma).');
+      subido = await subirArchivoASubcarpeta({
+        buffer: req.file.buffer, mimetype: 'application/pdf', nombre, carpetaPadreId: carpeta,
+        subcarpeta: `${limpio(req.body?.semana) || 'Sin semana'} - Proformas`,
+      });
+    }
+    await q(`INSERT INTO gd_proformas_drive (fila_clave, drive_id, url, nombre, guardado_por, createdAt, updatedAt)
+             VALUES (:clave, :id, :url, :nombre, :u, NOW(), NOW())
+             ON DUPLICATE KEY UPDATE drive_id = VALUES(drive_id), url = VALUES(url), nombre = VALUES(nombre), guardado_por = VALUES(guardado_por), updatedAt = NOW()`,
+    { clave, id: subido.id, url: subido.url, nombre, u: usuario }, db.sequelize.QueryTypes.INSERT);
+    res.json({ url: subido.url, nombre, guardado_por: usuario, fecha: new Date(), actualizado: Boolean(previo) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Asignacion de la gestion de cada embarque a un usuario. La ven todos; la cambia quien configura (proforma_columnas).
+router.get('/asignaciones/usuarios', jwt, async (req, res, next) => {
+  try {
+    res.json(await q(`SELECT username, TRIM(CONCAT(COALESCE(nombre, ''), ' ', COALESCE(apellido, ''))) AS nombre
+                      FROM usuarios WHERE COALESCE(isBlock, 0) = 0 ORDER BY nombre, username`));
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/asignaciones/estado', jwt, express.json(), async (req, res, next) => {
+  try {
+    const ids = (Array.isArray(req.body?.embarques) ? req.body.embarques : []).map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 2000);
+    if (!ids.length) return res.json({});
+    const filas = await q(`SELECT a.id_embarque, a.username, a.asignado_por, a.updatedAt,
+                                  TRIM(CONCAT(COALESCE(u.nombre, ''), ' ', COALESCE(u.apellido, ''))) AS nombre
+                           FROM gd_asignaciones a LEFT JOIN usuarios u ON u.username = a.username
+                           WHERE a.id_embarque IN (:ids)`, { ids });
+    res.json(Object.fromEntries(filas.map((f) => [f.id_embarque, { username: f.username, nombre: f.nombre || f.username, asignado_por: f.asignado_por, fecha: f.updatedAt }])));
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.put('/asignaciones/:idEmbarque', jwt, checkPermisoBoton('proforma_columnas'), express.json(), async (req, res, next) => {
+  try {
+    const id = Number(req.params.idEmbarque);
+    if (!Number.isInteger(id) || id <= 0) throw boom.badRequest('Embarque inválido.');
+    const username = String(req.body?.username || '').trim();
+    if (!username) {
+      await q('DELETE FROM gd_asignaciones WHERE id_embarque = :id', { id }, db.sequelize.QueryTypes.DELETE);
+      return res.json(null);
+    }
+    const [u] = await q(`SELECT username, TRIM(CONCAT(COALESCE(nombre, ''), ' ', COALESCE(apellido, ''))) AS nombre FROM usuarios WHERE username = :username`, { username });
+    if (!u) throw boom.badRequest('El usuario no existe.');
+    await q(`INSERT INTO gd_asignaciones (id_embarque, username, asignado_por, createdAt, updatedAt) VALUES (:id, :username, :por, NOW(), NOW())
+             ON DUPLICATE KEY UPDATE username = VALUES(username), asignado_por = VALUES(asignado_por), updatedAt = NOW()`,
+    { id, username, por: req.user?.username || null }, db.sequelize.QueryTypes.INSERT);
+    res.json({ username, nombre: u.nombre || username, asignado_por: req.user?.username || null, fecha: new Date() });
   } catch (error) {
     next(error);
   }

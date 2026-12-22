@@ -307,8 +307,25 @@ async function subirArchivoASubcarpeta({ buffer, mimetype, nombre, carpetaPadreI
     }
 }
 
+// Reemplaza el contenido de un archivo de Drive (mantiene el mismo id y enlace).
+async function actualizarArchivoDrive({ id, buffer, mimetype, nombre }) {
+    try {
+        const archivo = await drive.files.update({
+            fileId: id,
+            resource: nombre ? { name: nombre } : {},
+            media: { mimeType: mimetype || 'application/octet-stream', body: Readable.from(buffer) },
+            fields: 'id, webViewLink',
+            supportsAllDrives: true,
+        });
+        return { id: archivo.data.id, url: archivo.data.webViewLink };
+    } catch (error) {
+        throw normalizarErrorGoogleDrive(error);
+    }
+}
+
 module.exports = {
     subirArchivoASubcarpeta,
+    actualizarArchivoDrive,
     cargarEvidenciaLogistica,
     obtenerCarpetaPorNombre,
     listarFotosDeCarpeta,
