@@ -101,9 +101,13 @@ router.get('/profile/:username',
   checkSuperAdminRole,
   async (req, res, next) => {
     try {
+      // Desde una sesion «Ver como» no se puede abrir otra (evita encadenar suplantaciones).
+      if (req.user?.impersonadoPor) return res.status(403).json({ message: 'Salga de «Ver como» antes de abrir otro usuario.' });
       const profile = await service.getProfile(req.params.username);
       if (!profile.usuario) return res.status(404).json({ message: 'Usuario no encontrado' });
-      return res.json(profile);
+      const token = service.signTokenVerComo(profile.usuario, req.user.username);
+      console.info(`[ver-como] ${req.user.username} inicia sesion como ${profile.usuario.username}`);
+      return res.json({ ...profile, token });
     } catch (err) {
       return next(err);
     }

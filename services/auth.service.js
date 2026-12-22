@@ -64,6 +64,13 @@ class AuthService {
     return jwt.sign({ username, id_rol }, env.secret, { expiresIn: '24h' });
   }
 
+  // «Ver como»: token del usuario observado, firmado para el super administrador que lo pide.
+  // Las acciones quedan a nombre del usuario observado; impersonadoPor deja rastro de quien las hizo.
+  signTokenVerComo(user, admin) {
+    const id_rol = normalizeRole(user.id_rol);
+    return jwt.sign({ username: user.username, id_rol, impersonadoPor: admin }, env.secret, { expiresIn: '2h' });
+  }
+
 async recoveryPassword(username) {
     const user = await service.findOne(username);
     if (!user) {

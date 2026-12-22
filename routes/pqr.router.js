@@ -9,6 +9,9 @@ const { checkPermisoBoton, normalizeRole, ROLES } = require('../middlewares/auth
 // PQRS: cualquier usuario envia y ve las suyas; con el permiso «pqr_responder» se ven todas, se
 // responden y se cambia el estado. Quien la envio y los usuarios en copia la ven y escriben mientras no este Cerrada.
 // Los usuarios en copia los pone quien la envia (al crearla o despues) o quien la gestiona.
+// Turnos: quien la envio y los usuarios en copia son un solo lado; si el ultimo mensaje (o la descripcion) es de ese lado,
+// esperan la respuesta de quien la gestiona. Mientras esperan, el autor del ultimo mensaje puede complementarlo.
+// Cerrada: nadie escribe; quien la gestiona la pasa a «En proceso» para volver a escribir.
 // Soportes (PDF/imagen) en Drive: carpeta del modulo de configuracion «PQRS» (detalles.carpeta) o,
 // si no hay, la de soportes de Gestion Documental; subcarpeta «PQRS <id>».
 const router = express.Router();
@@ -73,7 +76,10 @@ const SELECT = `SELECT p.id, p.tipo, p.asunto, p.descripcion, p.username, p.esta
                   LEFT JOIN usuarios r ON r.username = p.respondido_por`;
 
 async function copiasDe(id) {
-  return q(`SELECT c.username, ${nombreUsuario('u')} nombre FROM pqr_copias c LEFT JOIN usuarios u ON u.username = c.username
+  // fija: ya hubo un mensaje despues de ponerlo en copia (desde ahi solo quien gestiona lo quita).
+  return q(`SELECT c.username, ${nombreUsuario('u')} nombre,
+                   EXISTS (SELECT 1 FROM pqr_mensajes m WHERE m.pqr_id = c.pqr_id AND m.createdAt > c.createdAt) fija
+              FROM pqr_copias c LEFT JOIN usuarios u ON u.username = c.username
              WHERE c.pqr_id = :id ORDER BY c.id`, { id });
 }
 
@@ -113,6 +119,24 @@ router.get('/novedades', jwt, async (req, res, next) => {
   }
 });
 
+// Estado de la conversacion para el usuario: si puede escribir o solo complementar su ultimo mensaje.
+async function turnoDe(p, copias, user) {
+  const u = user?.username || '';
+  const seguidores = new Set([p.username, ...copias.map((c) => c.username)]);
+  const [ultimo] = await q('SELECT id, username FROM pqr_mensajes WHERE pqr_id = :id ORDER BY id DESC LIMIT 1', { id: p.id });
+  const autor = ultimo ? ultimo.username : p.username;
+  const cerrada = p.estado === 'Cerrada';
+  const ladoSolicitante = seguidores.has(u);
+  const esperando = ladoSolicitante && seguidores.has(autor);
+  return {
+    seguidores,
+    ultimoId: ultimo ? ultimo.id : null,
+    puedeEscribir: !cerrada && !esperando,
+    esperando: !cerrada && esperando,
+    puedeComplementar: !cerrada && esperando && autor === u,
+  };
+}
+
 // Usuarios para poner en copia.
 router.get('/usuarios', jwt, async (req, res, next) => {
   try {
@@ -147,7 +171,8 @@ router.get('/', jwt, async (req, res, next) => {
 router.get('/:id', jwt, async (req, res, next) => {
   try {
     const { p, gestor, copias, duenio } = await cargarPqr(Number(req.params.id), req.user);
-    const seguidores = new Set([p.username, ...copias.map((c) => c.username)]);
+    const turno = await turnoDe(p, copias, req.user);
+    const { seguidores } = turno;
     await q(`INSERT INTO pqr_vistas (pqr_id, username, visto_en, createdAt, updatedAt) VALUES (:id, :u, NOW(), NOW(), NOW())
              ON DUPLICATE KEY UPDATE visto_en = NOW(), updatedAt = NOW()`, { id: p.id, u: req.user?.username || '' }, db.sequelize.QueryTypes.INSERT);
     const mensajes = await q(`SELECT m.id, m.username, m.mensaje, m.createdAt, ${nombreUsuario('u')} nombre
@@ -160,9 +185,12 @@ router.get('/:id', jwt, async (req, res, next) => {
       adjuntos,
       copias,
       puedeResponder: gestor,
-      puedeEscribir: gestor || p.estado !== 'Cerrada',
+      puedeEscribir: turno.puedeEscribir,
+      esperando: turno.esperando,
+      puedeComplementar: turno.puedeComplementar,
       // Copias: las cambia quien la gestiona o quien la envio (mientras no este cerrada).
       puedeCopiar: gestor || (duenio && p.estado !== 'Cerrada'),
+      puedeQuitarCopias: gestor,
     });
   } catch (error) {
     next(error);
@@ -194,8 +222,10 @@ router.post('/', jwt, subir, async (req, res, next) => {
 // Mensaje (y soportes): quien tiene el permiso siempre; quien la envio, mientras no este Cerrada.
 router.post('/:id/mensajes', jwt, subir, async (req, res, next) => {
   try {
-    const { p, gestor, copias } = await cargarPqr(Number(req.params.id), req.user);
-    if (!gestor && p.estado === 'Cerrada') throw boom.forbidden('La PQRS está cerrada: ya no se puede responder.');
+    const { p, copias } = await cargarPqr(Number(req.params.id), req.user);
+    if (p.estado === 'Cerrada') throw boom.forbidden('La PQRS está cerrada: para escribir, quien la gestiona debe pasarla a En proceso.');
+    const turno = await turnoDe(p, copias, req.user);
+    if (!turno.puedeEscribir) throw boom.forbidden('Debe esperar la respuesta de quien gestiona la PQRS. Puede complementar su último mensaje.');
     const mensaje = texto(req.body?.mensaje, 5000);
     if (!mensaje && !req.files?.length) throw boom.badRequest('Escriba un mensaje o adjunte un soporte.');
     if (req.files?.length && !(await carpetaDrive())) throw boom.badRequest('No hay carpeta de Drive configurada para los soportes de PQRS.');
@@ -217,12 +247,45 @@ router.post('/:id/mensajes', jwt, subir, async (req, res, next) => {
   }
 });
 
+// Complementar el ultimo mensaje propio (texto y/o soportes) mientras espera la respuesta.
+router.post('/:id/complemento', jwt, subir, async (req, res, next) => {
+  try {
+    const { p, copias } = await cargarPqr(Number(req.params.id), req.user);
+    const turno = await turnoDe(p, copias, req.user);
+    if (!turno.puedeComplementar) throw boom.forbidden('Solo puede complementar su último mensaje mientras espera la respuesta.');
+    const extra = texto(req.body?.mensaje, 5000);
+    if (!extra && !req.files?.length) throw boom.badRequest('Escriba el complemento o adjunte un soporte.');
+    if (req.files?.length && !(await carpetaDrive())) throw boom.badRequest('No hay carpeta de Drive configurada para los soportes de PQRS.');
+    const u = req.user?.username || '';
+    if (extra) {
+      if (turno.ultimoId) {
+        await q("UPDATE pqr_mensajes SET mensaje = LEFT(CONCAT_WS('\\n\\n', NULLIF(mensaje, ''), :t), 10000), updatedAt = NOW() WHERE id = :m",
+          { t: extra, m: turno.ultimoId }, db.sequelize.QueryTypes.UPDATE);
+      } else {
+        await q("UPDATE pqrs SET descripcion = LEFT(CONCAT_WS('\\n\\n', descripcion, :t), 10000) WHERE id = :id", { t: extra, id: p.id }, db.sequelize.QueryTypes.UPDATE);
+      }
+    }
+    await guardarAdjuntos(req.files, p.id, turno.ultimoId, u);
+    await marcarCambio(p.id, u);
+    res.json({ ok: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // Usuarios en copia: reemplaza la lista. Quien la gestiona, o quien la envio mientras no este cerrada.
 router.put('/:id/copias', jwt, express.json(), async (req, res, next) => {
   try {
     const { p, gestor, duenio } = await cargarPqr(Number(req.params.id), req.user);
     if (!gestor && !(duenio && p.estado !== 'Cerrada')) throw boom.forbidden('No puede cambiar los usuarios en copia de esta PQRS.');
     const nuevos = await usuariosValidos(req.body?.usernames, p.username);
+    if (!gestor) {
+      const { copias } = await cargarPqr(p.id, req.user);
+      // Quien la envio puede retirar una copia puesta por error hasta que se envie un mensaje despues de agregarla.
+      if (copias.some((c) => Number(c.fija) && !nuevos.includes(c.username))) {
+        throw boom.forbidden('Ese usuario ya está fijo en copia: solo quien gestiona la PQRS puede quitarlo.');
+      }
+    }
     await db.sequelize.transaction(async (transaction) => {
       const op = (sql, replacements, type) => db.sequelize.query(sql, { replacements, type, transaction });
       if (nuevos.length) await op('DELETE FROM pqr_copias WHERE pqr_id = :id AND username NOT IN (:nuevos)', { id: p.id, nuevos }, db.sequelize.QueryTypes.DELETE);
