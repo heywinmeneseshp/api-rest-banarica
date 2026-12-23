@@ -21,6 +21,7 @@ router.put('/articulos', jwt, checkSuperAdminRole, ruta(async (req, res) => res.
 router.post('/tipos', jwt, checkSuperAdminRole, ruta(async (req, res) => res.json(await service.guardarTipo(req.body || {}))));
 router.get('/disponibles', jwt, ruta(async (req, res) => res.json(await service.disponibles())));
 router.post('/seriales', jwt, checkSuperAdminRole, ruta(async (req, res) => res.json(await service.asignarSeriales(req.body || {}, req.user?.username))));
+router.get('/combos', jwt, ruta(async (req, res) => res.json(await service.tiposPorCombo())));
 router.get('/combo/:consecutivo', jwt, ruta(async (req, res) => res.json(await service.tiposDeCombo(req.params.consecutivo))));
 router.put('/combo/:consecutivo', jwt, checkSuperAdminRole, ruta(async (req, res) => res.json(await service.guardarTiposDeCombo(req.params.consecutivo, req.body?.tipoIds))));
 router.get('/alerta', jwt, ruta(async (req, res) => res.json(await service.usuariosAlerta())));

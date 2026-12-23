@@ -120,6 +120,16 @@ class TermografoTiposService {
   }
 
   // ── Tipos que acepta cada combo ──
+  // Tipos de termografo de todos los combos: { consecutivo: "USB, Radio Frecuencia" } (para la tabla de Combos).
+  async tiposPorCombo() {
+    const filas = await q(`SELECT co.consecutivo, GROUP_CONCAT(t.nombre ORDER BY t.nombre SEPARATOR ', ') tipos
+      FROM termografo_combo_tipos ct
+      JOIN combos co ON co.id = ct.combo_id
+      JOIN termografo_tipos t ON t.id = ct.tipo_id
+      GROUP BY co.consecutivo`);
+    return Object.fromEntries(filas.map((f) => [f.consecutivo, f.tipos]));
+  }
+
   async tiposDeCombo(consecutivo) {
     const [combo] = await q('SELECT id FROM combos WHERE consecutivo = :c', { c: consecutivo });
     if (!combo) throw boom.notFound('Combo no encontrado');
