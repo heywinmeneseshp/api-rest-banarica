@@ -1,4 +1,6 @@
 const boom = require('@hapi/boom');
+const TermografoTiposService = require('../seguridad/termografoTipos.service');
+const termografoTipos = new TermografoTiposService();
 const { Op } = require('sequelize');
 const db = require('../../models');
 const MovimientoService = require('../movimientos.service');
@@ -346,7 +348,7 @@ class ProgramacionSerialesService {
     else await db.programacion_contenedor.create({ programacion_id: programacionId, id_contenedor: contenedorId, ...datos }, { transaction });
   }
 
-  async vincularContenedores(payload) {
+  async vincularContenedores(payload, usuario = null) {
     const rows = this.normalizeRows(payload);
     if (!rows.length) {
       throw boom.badRequest('Debes enviar al menos una programacion para vincular');
@@ -355,6 +357,7 @@ class ProgramacionSerialesService {
     const transaction = await db.sequelize.transaction();
     try {
       const updated = [];
+      const contenedorIds = new Set();
 
       for (const row of rows) {
         const programacionId = row.programacion_id || row.programacionId;
@@ -367,6 +370,7 @@ class ProgramacionSerialesService {
           continue;
         }
 
+        contenedorIds.add(contenedorId);
         await this.vincularProgramacionContenedor(programacionId, contenedorId, row.contenedor, transaction);
 
         const relaciones = await db.programacion_serial.findAll({
@@ -390,10 +394,14 @@ class ProgramacionSerialesService {
 
       await transaction.commit();
 
+      // Termografos de un tipo que el cliente no usa en esa fruta: aviso en pantalla y correo (no detiene nada).
+      const alertasTermografo = await termografoTipos.verificarYAvisar([...contenedorIds], usuario);
+
       return {
         message: 'Contenedores vinculados a seriales del programador',
         total: updated.length,
-        ids: updated
+        ids: updated,
+        alertasTermografo
       };
     } catch (error) {
       await transaction.rollback();

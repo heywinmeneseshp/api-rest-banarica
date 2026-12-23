@@ -1,4 +1,6 @@
 const boom = require('@hapi/boom');
+const TermografoTiposService = require('./termografoTipos.service');
+const termografoTipos = new TermografoTiposService();
 const db = require('../../models');
 const { Op, where, json } = require('sequelize');
 const serial_de_articulos = require('../../models/serial_de_articulos');
@@ -621,8 +623,12 @@ class SeguridadService {
     return almacenes[0];
   }
 
-  async cargarSeriales({ data, remision, pedido, semana, fecha, observaciones, username, cons_movimiento, sobrescribir }) {
+  async cargarSeriales({ data, remision, pedido, semana, fecha, observaciones, username, cons_movimiento, sobrescribir, tipoTermografoId }) {
     const consAlmacen = this.validateSerialUploadRows(data);
+    // Los termografos deben llegar con su tipo (USB, Radio Frecuencia, ...): si falta, no se carga nada.
+    const tiposTermografo = await termografoTipos.tiposDeCarga(data, tipoTermografoId);
+    // La columna tipo_termografo no es del serial.
+    data = data.map(({ tipo_termografo, ...fila }) => fila); // eslint-disable-line no-unused-vars
 
     const batchSize = 500; // TamaÃƒÂ±o del lote
     const t = await db.sequelize.transaction();
@@ -730,6 +736,8 @@ class SeguridadService {
           await historialMovimientoService.create(dataHistorial, t);
         };
       }
+
+      await termografoTipos.guardarTiposDeCarga(tiposTermografo, username, t);
 
       await t.commit();
       return {

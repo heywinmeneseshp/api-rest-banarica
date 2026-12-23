@@ -91,7 +91,7 @@ router.post('/vincular-contenedores',
   passport.authenticate('jwt', { session: false }),
   async (req, res, next) => {
   try {
-    const result = await service.vincularContenedores(req.body);
+    const result = await service.vincularContenedores(req.body, req.user?.username);
     res.json(result);
   } catch (error) {
     next(error);
