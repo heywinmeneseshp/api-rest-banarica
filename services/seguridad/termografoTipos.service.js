@@ -5,7 +5,8 @@ const EmailService = require('../email.service');
 
 // Tipos de termografo: catalogo, tipo de cada serial, tipos que acepta cada combo (fruta del cliente) y
 // la verificacion que se hace al sincronizar el Programador con el Listado (aviso + correo).
-const TERMOGRAFO = 'TER9';
+// Articulos de termografo por defecto si no se han configurado (detalles.productos del modulo TERMOGRAFOS).
+const TERMOGRAFOS_DEFECTO = ['TER9'];
 const MODULO = 'TERMOGRAFOS';
 const esc = (v) => String(v ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const q = (sql, replacements = {}, transaction) => db.sequelize.query(sql, { replacements, type: QueryTypes.SELECT, transaction });
@@ -40,18 +41,18 @@ class TermografoTiposService {
   async sinTipo() {
     const [r] = await q(`SELECT COUNT(*) n FROM serial_de_articulos sa
       LEFT JOIN termografo_serial_tipos st ON st.serial_articulo_id = sa.id
-      WHERE sa.cons_producto = :t AND st.id IS NULL`, { t: TERMOGRAFO });
+      WHERE sa.cons_producto IN (:t) AND st.id IS NULL`, { t: await this.articulos() });
     return Number(r?.n || 0);
   }
 
   // Termografos disponibles (sin usar ni dados de baja) con su almacen y su tipo actual, para elegirlos en la lista.
   async disponibles() {
-    return q(`SELECT sa.id, sa.serial, sa.bag_pack, sa.s_pack, sa.m_pack, sa.l_pack, sa.cons_almacen almacen, sa.createdAt creado, st.tipo_id tipoId, t.nombre tipo
+    return q(`SELECT sa.id, sa.cons_producto articulo, sa.serial, sa.bag_pack, sa.s_pack, sa.m_pack, sa.l_pack, sa.cons_almacen almacen, sa.createdAt creado, st.tipo_id tipoId, t.nombre tipo
       FROM serial_de_articulos sa
       LEFT JOIN termografo_serial_tipos st ON st.serial_articulo_id = sa.id
       LEFT JOIN termografo_tipos t ON t.id = st.tipo_id
-      WHERE sa.cons_producto = :t AND sa.available = 1 AND sa.id_contenedor IS NULL AND (sa.dado_de_baja IS NULL OR sa.dado_de_baja = 0)
-      ORDER BY (st.tipo_id IS NULL) DESC, sa.cons_almacen, sa.serial`, { t: TERMOGRAFO });
+      WHERE sa.cons_producto IN (:t) AND sa.available = 1 AND sa.id_contenedor IS NULL AND (sa.dado_de_baja IS NULL OR sa.dado_de_baja = 0)
+      ORDER BY (st.tipo_id IS NULL) DESC, sa.cons_almacen, sa.serial`, { t: await this.articulos() });
   }
 
   // Asigna un tipo a una lista de seriales de termografo (reemplaza el que tuvieran).
@@ -60,7 +61,7 @@ class TermografoTiposService {
     if (!lista.length) throw boom.badRequest('Escribe al menos un serial');
     const [tipo] = await q('SELECT id FROM termografo_tipos WHERE id = :id', { id: tipoId || 0 });
     if (!tipo) throw boom.badRequest('Elige un tipo de termografo');
-    const encontrados = await q('SELECT id, serial FROM serial_de_articulos WHERE cons_producto = :t AND serial IN (:lista)', { t: TERMOGRAFO, lista });
+    const encontrados = await q('SELECT id, serial FROM serial_de_articulos WHERE cons_producto IN (:t) AND serial IN (:lista)', { t: await this.articulos(), lista });
     for (const s of encontrados) {
       await exec(`INSERT INTO termografo_serial_tipos (serial_articulo_id, tipo_id, asignado_por, createdAt, updatedAt)
         VALUES (:sid, :tid, :u, NOW(), NOW())
@@ -75,7 +76,8 @@ class TermografoTiposService {
   // Cada termografo de la carga debe tener tipo: el de la columna "tipo_termografo" de la fila (por nombre) o el
   // elegido para toda la carga. Si alguno queda sin tipo, no se deja cargar. Devuelve Map serial -> tipo_id.
   async tiposDeCarga(data = [], tipoTermografoId = null, transaction) {
-    const termografos = (data || []).filter((f) => String(f?.cons_producto || '').trim() === TERMOGRAFO);
+    const articulos = new Set(await this.articulos());
+    const termografos = (data || []).filter((f) => articulos.has(String(f?.cons_producto || '').trim()));
     if (!termografos.length) return new Map();
     const tipos = await q('SELECT id, nombre FROM termografo_tipos WHERE activo = 1', {}, transaction);
     const porNombre = new Map(tipos.map((t) => [t.nombre.trim().toLowerCase(), Number(t.id)]));
@@ -107,7 +109,7 @@ class TermografoTiposService {
     if (!tiposPorSerial?.size) return;
     const seriales = [...tiposPorSerial.keys()];
     for (let i = 0; i < seriales.length; i += 1000) {
-      const filas = await q('SELECT id, serial FROM serial_de_articulos WHERE cons_producto = :t AND serial IN (:s)', { t: TERMOGRAFO, s: seriales.slice(i, i + 1000) }, transaction);
+      const filas = await q('SELECT id, serial FROM serial_de_articulos WHERE cons_producto IN (:t) AND serial IN (:s)', { t: await this.articulos(), s: seriales.slice(i, i + 1000) }, transaction);
       for (const f of filas) {
         await exec(`INSERT INTO termografo_serial_tipos (serial_articulo_id, tipo_id, asignado_por, createdAt, updatedAt)
           VALUES (:sid, :tid, :u, NOW(), NOW())
@@ -143,23 +145,53 @@ class TermografoTiposService {
     return ids;
   }
 
-  // ── Destinatarios de la alerta (modulo de configuracion TERMOGRAFOS, detalles.alertaUsuarios) ──
-  async usuariosAlerta() {
+  // ── Configuracion (modulo TERMOGRAFOS): { alertaUsuarios: [usernames], productos: [consecutivos de articulo] } ──
+  async config() {
     const conf = await db.configuracion.findOne({ where: { modulo: MODULO } });
     try {
       const d = typeof conf?.detalles === 'string' ? JSON.parse(conf.detalles || '{}') : (conf?.detalles || {});
-      return Array.isArray(d.alertaUsuarios) ? d.alertaUsuarios.map(String) : [];
+      return d && typeof d === 'object' ? d : {};
     } catch {
-      return [];
+      return {};
     }
+  }
+
+  async guardarConfig(cambios) {
+    const detalles = JSON.stringify({ ...(await this.config()), ...cambios });
+    const conf = await db.configuracion.findOne({ where: { modulo: MODULO } });
+    if (conf) await conf.update({ detalles });
+    else await db.configuracion.create({ modulo: MODULO, habilitado: true, detalles });
+  }
+
+  // Articulos (productos con serial) que son termografos.
+  async articulos() {
+    const d = await this.config();
+    const lista = Array.isArray(d.productos) ? d.productos.map(String).filter(Boolean) : [];
+    return lista.length ? lista : TERMOGRAFOS_DEFECTO;
+  }
+
+  async guardarArticulos(productos = []) {
+    const lista = [...new Set((productos || []).map((p) => String(p || '').trim()).filter(Boolean))];
+    if (!lista.length) throw boom.badRequest('Marca al menos un artículo de termógrafo');
+    const validos = await q('SELECT consecutivo FROM productos WHERE consecutivo IN (:l)', { l: lista });
+    if (validos.length !== lista.length) throw boom.badRequest('Algún artículo no existe');
+    await this.guardarConfig({ productos: lista });
+    return lista;
+  }
+
+  // Productos con serial, para elegir cuales son termografos.
+  async productosConSerial() {
+    return q('SELECT consecutivo, name FROM productos WHERE serial = 1 ORDER BY name');
+  }
+
+  async usuariosAlerta() {
+    const d = await this.config();
+    return Array.isArray(d.alertaUsuarios) ? d.alertaUsuarios.map(String) : [];
   }
 
   async guardarUsuariosAlerta(usuarios = []) {
     const lista = [...new Set((usuarios || []).map((u) => String(u || '').trim()).filter(Boolean))];
-    const conf = await db.configuracion.findOne({ where: { modulo: MODULO } });
-    const detalles = JSON.stringify({ alertaUsuarios: lista });
-    if (conf) await conf.update({ detalles });
-    else await db.configuracion.create({ modulo: MODULO, habilitado: true, detalles });
+    await this.guardarConfig({ alertaUsuarios: lista });
     return lista;
   }
 
@@ -173,7 +205,7 @@ class TermografoTiposService {
       FROM serial_de_articulos sa
       LEFT JOIN termografo_serial_tipos st ON st.serial_articulo_id = sa.id
       LEFT JOIN termografo_tipos t ON t.id = st.tipo_id
-      WHERE sa.cons_producto = :t AND sa.id_contenedor IN (:ids) AND (sa.dado_de_baja IS NULL OR sa.dado_de_baja = 0)`, { t: TERMOGRAFO, ids });
+      WHERE sa.cons_producto IN (:t) AND sa.id_contenedor IN (:ids) AND (sa.dado_de_baja IS NULL OR sa.dado_de_baja = 0)`, { t: await this.articulos(), ids });
     if (!termografos.length) return [];
     const frutas = await q(`SELECT DISTINCT l.id_contenedor, c.contenedor, l.id_producto combo_id, co.nombre combo, cl.cod cliente
       FROM Listados l

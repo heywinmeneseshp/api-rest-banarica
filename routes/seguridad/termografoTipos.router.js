@@ -15,7 +15,9 @@ const ruta = (fn) => async (req, res, next) => {
   }
 };
 
-router.get('/tipos', jwt, ruta(async (req, res) => res.json({ tipos: await service.tipos(), sinTipo: await service.sinTipo() })));
+router.get('/tipos', jwt, ruta(async (req, res) => res.json({ tipos: await service.tipos(), sinTipo: await service.sinTipo(), articulos: await service.articulos() })));
+router.get('/articulos', jwt, ruta(async (req, res) => res.json({ articulos: await service.articulos(), productos: await service.productosConSerial() })));
+router.put('/articulos', jwt, checkSuperAdminRole, ruta(async (req, res) => res.json(await service.guardarArticulos(req.body?.productos))));
 router.post('/tipos', jwt, checkSuperAdminRole, ruta(async (req, res) => res.json(await service.guardarTipo(req.body || {}))));
 router.get('/disponibles', jwt, ruta(async (req, res) => res.json(await service.disponibles())));
 router.post('/seriales', jwt, checkSuperAdminRole, ruta(async (req, res) => res.json(await service.asignarSeriales(req.body || {}, req.user?.username))));
