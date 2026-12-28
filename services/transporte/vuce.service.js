@@ -38,6 +38,7 @@ class VuceService {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) throw boom.badRequest('Fecha invalida (AAAA-MM-DD).');
     const vista = body.vista === 'sin_contenedor' ? 'sin_contenedor' : 'contenedores';
     const movimientos = (Array.isArray(body.movimientos) ? body.movimientos : []).map(Number).filter(Boolean);
+    const sinPlaca = new Set((Array.isArray(body.movimientosSinPlaca) ? body.movimientosSinPlaca : []).map(Number).filter(Boolean));
     const productosSello = new Set((Array.isArray(body.productosSello) ? body.productosSello : []).map(texto).filter(Boolean));
 
     const where = {
@@ -120,24 +121,24 @@ class VuceService {
       const combos = new Map();
       const idsCombo = [...new Set(pvs.map((x) => x.producto_id).filter(Boolean))];
       if (idsCombo.length) {
-        (await db.combos.findAll({ where: { id: { [Op.in]: idsCombo } }, attributes: ['id', 'peso_neto', 'peso_bruto'], raw: true }))
+        (await db.combos.findAll({ where: { id: { [Op.in]: idsCombo } }, attributes: ['id', 'peso_neto', 'peso_bruto', 'cajas_por_palet', 'palets_por_contenedor'], raw: true }))
           .forEach((c) => combos.set(String(c.id), c));
       }
       const pesoPorProg = new Map();
       pvs.forEach((x) => {
         const c = combos.get(String(x.producto_id));
         const cant = Number(x.cantidad) || 0;
-        const acc = pesoPorProg.get(String(x.programacion_id)) || { cajas: 0, neto: 0, bruto: 0 };
+        const acc = pesoPorProg.get(String(x.programacion_id)) || { cajas: 0, neto: 0, bruto: 0, cont: 0 };
         acc.cajas += cant;
+        // Fraccion de contenedor de este producto (cajas / cajas por contenedor).
+        const cap = (Number(c?.cajas_por_palet) || 0) * (Number(c?.palets_por_contenedor) || 0);
+        if (cap) acc.cont += cant / cap;
         acc.neto += cant * (Number(c?.peso_neto) || 0);
         acc.bruto += cant * (Number(c?.peso_bruto) || 0);
         pesoPorProg.set(String(x.programacion_id), acc);
       });
 
-      return {
-        vista,
-        fecha,
-        filas: rows.map((p) => {
+      const filasPuerto = rows.map((p) => {
           const booking = texto(p.bl);
           const peso = pesoPorProg.get(String(p.id));
           const emb = embPorBooking.get(booking);
@@ -158,9 +159,13 @@ class VuceService {
             peso_bruto: peso ? Math.round(peso.bruto * 100) / 100 : null,
             placas: placasPorProg.get(p.id) || [],
             movimiento: this.nombreMovimiento(p),
-          });
-        }),
-      };
+          }, { cont_equiv: peso?.cont || 0 });
+      });
+      // Puerto: cada movimiento es un viaje con parte de la fruta, asi que el avance por SAE (linea
+      // Puerto) es en contenedores equivalentes acumulados (con decimales), en el orden de registro.
+      const ordenPuerto = new Map(rows.map((p) => [`M${p.id}`, p.id]));
+      const resumenSae = await this.avanceSae(filasPuerto, fecha, 'Puerto', (f) => ordenPuerto.get(f.clave) || 0, true);
+      return { vista, fecha, filas: filasPuerto, resumenSae };
     }
 
     // Agrupar movimientos por codigo de contenedor.
@@ -232,7 +237,10 @@ class VuceService {
 
     const filas = [];
     for (const [codigo, progs] of porContenedor) {
-      const placas = progs.flatMap((p) => placasPorProg.get(p.id) || []);
+      // Placas: sin las de los movimientos configurados como "sin placa" (ej. camion local que lleva
+      // el contenedor entre fincas); si el contenedor solo tiene esos movimientos, se dejan.
+      const conPlaca = progs.filter((p) => !sinPlaca.has(Number(p.movimiento_id)));
+      const placas = (conPlaca.length ? conPlaca : progs).flatMap((p) => placasPorProg.get(p.id) || []);
       const ids = new Set();
       progs.forEach((p) => (p.contenedores_vinculados || []).forEach((v) => ids.add(v.id_contenedor)));
       const lineas = [...ids].flatMap((id) => listadosPorContenedor.get(id) || []);
@@ -300,8 +308,107 @@ class VuceService {
         }));
       }
     }
-    filas.sort((a, b) => a.contenedor.localeCompare(b.contenedor) || a.semana.localeCompare(b.semana) || a.lugar.localeCompare(b.lugar));
-    return { vista, fecha, filas };
+    // Avance por SAE (ej. 3/12): orden de registro en el Programador contra los contenedores que
+    // le tocan a la SAE segun la Programacion de Corte del dia.
+    const ordenContenedor = new Map([...porContenedor].map(([c, progs]) => [c, Math.min(...progs.map((p) => p.id))]));
+    const resumenSae = await this.avanceSae(filas, fecha, 'Finca', (f) => ordenContenedor.get(f.contenedor) || 0);
+    return { vista, fecha, filas, resumenSae };
+  }
+
+  // Avance por SAE (ej. 3/12): orden de registro en el Programador contra los contenedores que le
+  // tocan a la SAE segun la Programacion de Corte del dia (Finca o Puerto). Agrega sae_avance a cada
+  // fila, ordena las filas agrupadas por SAE y en orden de registro, y devuelve el resumen.
+  // fraccion: cada fila suma su fraccion de contenedor (Puerto) en vez de 1; se muestra con 1 decimal.
+  async avanceSae(filas, fecha, lugar, ordenDe, fraccion = false) {
+    const totales = await this.contenedoresPorSae(fecha, lugar, fraccion);
+    const dec = (v) => (fraccion ? String(Math.round(v * 10) / 10) : String(v));
+    const llegados = new Map();
+    const orden = new Map(filas.map((f) => [f, ordenDe(f)]));
+    [...filas].sort((a, b) => orden.get(a) - orden.get(b)).forEach((f) => {
+      if (!f.sae) return;
+      const n = (llegados.get(f.sae) || 0) + (fraccion ? Number(f.cont_equiv) || 0 : 1);
+      llegados.set(f.sae, n);
+      f.sae_pos = n;
+      f.sae_avance = `${dec(n)}/${totales.has(f.sae) ? dec(totales.get(f.sae)) : '?'}`;
+    });
+    const pos = (f) => (f.sae_avance ? f.sae_pos : Infinity);
+    filas.sort((a, b) => (!a.sae) - (!b.sae) || a.sae.localeCompare(b.sae) || pos(a) - pos(b) || orden.get(a) - orden.get(b) || a.lugar.localeCompare(b.lugar));
+    return [...new Set([...totales.keys(), ...llegados.keys()])]
+      .map((sae) => {
+        const red = (v) => (fraccion ? Math.round(v * 10) / 10 : v);
+        return { sae, llegados: red(llegados.get(sae) || 0), total: totales.has(sae) ? red(totales.get(sae)) : null };
+      })
+      .sort((a, b) => a.sae.localeCompare(b.sae));
+  }
+
+  // Contenedores que le tocan a cada SAE en el dia segun la Programacion de Corte: por embarque y
+  // embarque: suma de (cajas del corte / cajas por contenedor de cada producto), redondeada hacia
+  // arriba una vez (asi un contenedor con varios productos o de dos fincas cuenta una vez).
+  // La SAE del embarque es la de su linea en Gestion Documental (Finca o Puerto segun el proceso de
+  // empaque) o la original del embarque. Devuelve Map sae -> contenedores.
+  // fraccion: suma exacta de contenedores (con decimales), sin redondear hacia arriba.
+  async contenedoresPorSae(fecha, soloLugar = null, fraccion = false) {
+    const T = (m) => db[m].getTableName();
+    const conf = await db.configuracion.findOne({ where: { modulo: 'Proforma' } });
+    let procesosPuerto = ['Puerto'];
+    try {
+      const d = typeof conf?.detalles === 'string' ? JSON.parse(conf.detalles) : (conf?.detalles || {});
+      if (Array.isArray(d.procesosPuerto)) procesosPuerto = d.procesosPuerto.map(texto).filter(Boolean);
+    } catch { /* configuracion invalida: la de por defecto */ }
+    const corte = await db.sequelize.query(
+      `SELECT pc.id_embarque, TRIM(pc.booking) booking, pc.id_combo, TRIM(COALESCE(pc.proceso_empaque, '')) proceso, SUM(pc.cajas) cajas,
+              MAX(COALESCE(c.cajas_por_palet, 0) * COALESCE(c.palets_por_contenedor, 0)) cap
+         FROM ${T('programacionCorte')} pc
+         LEFT JOIN ${T('combos')} c ON c.id = pc.id_combo
+        WHERE pc.fecha = :fecha
+        GROUP BY pc.id_embarque, TRIM(pc.booking), pc.id_combo, TRIM(COALESCE(pc.proceso_empaque, ''))`,
+      { replacements: { fecha }, type: db.Sequelize.QueryTypes.SELECT }
+    );
+    const totales = new Map();
+    if (!corte.length) return totales;
+    // Embarque de cada fila: id_embarque del corte o, si falta, por booking.
+    const bookings = [...new Set(corte.filter((c) => !c.id_embarque && c.booking).map((c) => c.booking))];
+    const embPorBooking = new Map();
+    if (bookings.length) {
+      (await db.Embarque.findAll({ where: { booking: { [Op.in]: bookings } }, attributes: ['id', 'booking'], order: [['id', 'ASC']] }))
+        .forEach((e) => embPorBooking.set(texto(e.booking), e.id));
+    }
+    const filasCorte = corte.map((c) => ({
+      ...c,
+      emb: c.id_embarque || embPorBooking.get(c.booking) || null,
+      lugar: procesosPuerto.includes(texto(c.proceso)) ? 'Puerto' : 'Finca',
+    })).filter((c) => c.emb && (!soloLugar || c.lugar === soloLugar));
+    const ids = [...new Set(filasCorte.map((c) => c.emb))];
+    if (!ids.length) return totales;
+    const embs = new Map();
+    (await db.Embarque.findAll({ where: { id: { [Op.in]: ids } }, attributes: ['id', 'sae_original'] }))
+      .forEach((e) => embs.set(e.id, e));
+    const gd = new Map();
+    (await db.sequelize.query('SELECT fila_clave, sae FROM gd_lineas WHERE fila_clave IN (:claves)',
+      { replacements: { claves: ids.flatMap((id) => [`${id}|Finca`, `${id}|Puerto`]) }, type: db.Sequelize.QueryTypes.SELECT }))
+      .forEach((x) => gd.set(x.fila_clave, texto(x.sae)));
+    // Cajas por embarque + lugar + producto (sumando todas las fincas).
+    const grupos = new Map();
+    filasCorte.forEach((c) => {
+      const k = `${c.emb}|${c.lugar}|${c.id_combo || ''}`;
+      const g = grupos.get(k) || { emb: c.emb, lugar: c.lugar, cajas: 0, cap: Number(c.cap) || 0 };
+      g.cajas += Number(c.cajas) || 0;
+      grupos.set(k, g);
+    });
+    // Fraccion de contenedor de cada producto, sumada por embarque + lugar y redondeada una sola vez:
+    // un contenedor con varios productos (o de varias fincas) cuenta como uno.
+    const porEmbarque = new Map();
+    grupos.forEach((g) => {
+      if (!g.cajas || !g.cap) return;
+      const k = `${g.emb}|${g.lugar}`;
+      porEmbarque.set(k, { emb: g.emb, lugar: g.lugar, fraccion: (porEmbarque.get(k)?.fraccion || 0) + g.cajas / g.cap });
+    });
+    porEmbarque.forEach((g) => {
+      const sae = texto(gd.get(`${g.emb}|${g.lugar}`) || gd.get(`${g.emb}|Finca`) || embs.get(g.emb)?.sae_original);
+      if (!sae) return;
+      totales.set(sae, (totales.get(sae) || 0) + (fraccion ? g.fraccion : Math.ceil(g.fraccion - 1e-9)));
+    });
+    return totales;
   }
 
   // Compara por fruta las cajas de la Programacion de Corte del dia (Finca o Puerto segun la vista,
@@ -449,7 +556,7 @@ class VuceService {
   }
 
   filaBase({ clave, contenedor, lugar = '', lugar_llenado = '', sae = '', anuncio = '', naviera = '', semana = '', buque = '', booking = '', fecha_embarque = '', cajas = 0,
-    peso_neto = null, peso_bruto = null, placas = [], sellos = [], movimiento = '', nota = '' }) {
+    peso_neto = null, peso_bruto = null, placas = [], sellos = [], movimiento = '', nota = '' }, extra = {}) {
     const ultima = placas[placas.length - 1] || {};
     return {
       clave,
@@ -475,6 +582,7 @@ class VuceService {
       movimiento,
       placas,
       nota,
+      ...extra,
     };
   }
 }
