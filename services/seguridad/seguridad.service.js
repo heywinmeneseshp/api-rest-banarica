@@ -1047,7 +1047,7 @@ class SeguridadService {
 
     const {
       cons_producto, serial, bag_pack, s_pack, m_pack, l_pack,
-      cons_almacen, available, id_contenedor, id_motivo_de_uso, cons_movimiento, contenedor, dado_de_baja
+      cons_almacen, available, id_contenedor, id_motivo_de_uso, cons_movimiento, contenedor, dado_de_baja, seriales, campoSeriales
     } = body;
 
     // 1. ConstrucciÃƒÂ³n dinÃƒÂ¡mica de filtros para mejorar el rendimiento de la DB
@@ -1062,6 +1062,12 @@ class SeguridadService {
     if (id_contenedor) filters.id_contenedor = id_contenedor;
     if (id_motivo_de_uso) filters.id_motivo_de_uso = id_motivo_de_uso;
     if (cons_movimiento) filters.cons_movimiento = cons_movimiento;
+    // Lista exacta de seriales (agregar varios en transferencias): por serial externo (bag_pack) o interno.
+    if (Array.isArray(seriales) && seriales.length) {
+      const lista = [...new Set(seriales.map((v) => String(v ?? '').trim()).filter(Boolean))].slice(0, 2000);
+      const campo = ['serial', 'bag_pack', 's_pack', 'm_pack', 'l_pack'].includes(campoSeriales) ? campoSeriales : 'bag_pack';
+      filters[campo] = { [Op.in]: lista };
+    }
 
     // Manejo de almacenes (Array o String)
     if (cons_almacen) {

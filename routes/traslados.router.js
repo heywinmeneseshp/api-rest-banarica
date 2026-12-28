@@ -99,7 +99,7 @@ router.post("/ejecutar",
   validatorHandler(ejecutarTraslado, "body"),
   async (req, res, next) => {
     try {
-      const result = await service.executeTransfer(req.body);
+      const result = await service.executeTransfer({ ...req.body, creado_por: req.user?.username || null });
       res.json(result);
     } catch (error) {
       next(error);
@@ -124,7 +124,7 @@ router.post("/pendiente",
   validatorHandler(ejecutarTraslado, "body"),
   async (req, res, next) => {
     try {
-      const result = await service.crearPendiente(req.body);
+      const result = await service.crearPendiente({ ...req.body, creado_por: req.user?.username || null });
       res.json(result);
     } catch (error) {
       next(error);

@@ -64,6 +64,7 @@ const proformaRouter = require('./logistica/proforma.router.js');
 const recepcionPuertoRouter = require('./logistica/recepcionPuerto.router.js');
 const pqrRouter = require('./pqr.router.js');
 const termografoTiposRouter = require('./seguridad/termografoTipos.router.js');
+const claimsRouter = require('./logistica/claims.router.js');
 const programacionCorteRouter = require('./logistica/programacionCorte.router.js');
 const llenadoPuertoRouter = require('./logistica/llenadoPuerto.router.js');
 
@@ -142,6 +143,7 @@ function routerApi(app) {
   router.use('/recepcion-puerto', recepcionPuertoRouter);
   router.use('/pqr', pqrRouter);
   router.use('/termografos', termografoTiposRouter);
+  router.use('/claims', claimsRouter);
   router.use('/programacion-corte', programacionCorteRouter);
   router.use('/llenado-puerto', llenadoPuertoRouter);
 

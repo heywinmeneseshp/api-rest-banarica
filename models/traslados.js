@@ -35,6 +35,7 @@ module.exports = (sequelize, DataTypes) => {
     evidencia_carpeta_url: DataTypes.STRING,
     evidencia_fecha: DataTypes.DATE,
     evidencia_total_fotos: DataTypes.INTEGER,
+    creado_por: DataTypes.STRING,
   }, {
     sequelize,
     modelName: 'traslados',

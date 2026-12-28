@@ -40,7 +40,7 @@ class TrasladosService {
   }
 
   async executeTransfer(data) {
-    const { origen, destino, semana, fecha, items, observaciones } = data;
+    const { origen, destino, semana, fecha, items, observaciones, creado_por } = data;
 
     if (origen === destino) {
       throw boom.badRequest('El origen y el destino no pueden ser el mismo.');
@@ -107,6 +107,7 @@ class TrasladosService {
         fecha_entrada: fecha,
         observaciones: observaciones || `Precintos transferidos al almacen ${destino}`,
         semana,
+        creado_por: creado_por || null,
       }, t);
 
       if (items.length > 0) {
@@ -183,7 +184,7 @@ class TrasladosService {
   }
 
   async crearPendiente(data) {
-    const { origen, destino, semana, fecha, items, observaciones, realizado_por } = data;
+    const { origen, destino, semana, fecha, items, observaciones, realizado_por, creado_por } = data;
 
     if (origen === destino) {
       throw boom.badRequest('El origen y el destino no pueden ser el mismo.');
@@ -251,6 +252,7 @@ class TrasladosService {
         fecha_entrada: null,
         observaciones: observaciones || `Precintos transferidos al almacen ${destino}`,
         semana,
+        creado_por: creado_por || null,
       }, t);
 
       // Reservar los seriales: se marcan como no disponibles y se etiquetan con el
@@ -296,6 +298,9 @@ class TrasladosService {
     }
     if (traslado.estado !== 'Pendiente') {
       throw boom.badRequest(`El traslado ya fue procesado (estado actual: ${traslado.estado}).`);
+    }
+    if (traslado.creado_por && String(traslado.creado_por).toLowerCase() === String(usuario?.username || '').toLowerCase()) {
+      throw boom.forbidden('No puedes aceptar una transferencia que enviaste tú. Debe aceptarla otro usuario del almacén destino.');
     }
 
     const tienePermiso = await this._usuarioTienePermisoAlmacen(usuario, traslado.destino);
