@@ -61,35 +61,40 @@ class ProgramacionSerialesService {
     return createdMotivo.id;
   }
 
-  async resolveSerial(row, transaction) {
+  // Devuelve la lista de seriales a consumir. Por bag_pack (Serial Externo) se consumen
+  // todos los disponibles con ese valor; por serial interno o id, solo ese registro.
+  async resolveSeriales(row, transaction) {
     if (row.serial_articulo_id || row.id_serial_articulo) {
       const serial = await db.serial_de_articulos.findByPk(row.serial_articulo_id || row.id_serial_articulo, { transaction });
       if (!serial) {
         throw boom.notFound(`El serial con ID ${row.serial_articulo_id || row.id_serial_articulo} no existe`);
       }
-      return serial;
+      return [serial];
     }
 
-    const serialValue = String(row.serial || row.bag_pack || '').trim();
+    const bagPack = String(row.bag_pack || '').trim();
+    if (bagPack) {
+      const seriales = await db.serial_de_articulos.findAll({ where: { bag_pack: bagPack }, transaction });
+      if (!seriales.length) {
+        throw boom.notFound(`El serial externo ${bagPack} no existe`);
+      }
+      const disponibles = seriales.filter((s) => s.available !== false);
+      if (!disponibles.length) {
+        throw boom.conflict(`El serial externo ${bagPack} no esta disponible`);
+      }
+      return disponibles;
+    }
+
+    const serialValue = String(row.serial || '').trim();
     if (!serialValue) {
       throw boom.badRequest('Debes indicar serial_articulo_id, serial o bag_pack');
     }
 
-    const serial = await db.serial_de_articulos.findOne({
-      where: {
-        [Op.or]: [
-          { serial: serialValue },
-          { bag_pack: serialValue }
-        ]
-      },
-      transaction
-    });
-
+    const serial = await db.serial_de_articulos.findOne({ where: { serial: serialValue }, transaction });
     if (!serial) {
       throw boom.notFound(`El serial ${serialValue} no existe`);
     }
-
-    return serial;
+    return [serial];
   }
 
   async validateUserCanUseSerial(serial, user, transaction) {
@@ -215,43 +220,45 @@ class ProgramacionSerialesService {
           throw boom.badRequest('Todos los seriales del lote deben pertenecer a la misma programacion');
         }
 
-        const serial = await this.resolveSerial(row, transaction);
-        await this.validateUserCanUseSerial(serial, user, transaction);
-        if (serial.available === false) {
-          throw boom.conflict(`El serial ${serial.bag_pack || serial.serial} no esta disponible`);
-        }
+        const seriales = await this.resolveSeriales(row, transaction);
+        for (const serial of seriales) {
+          await this.validateUserCanUseSerial(serial, user, transaction);
+          if (serial.available === false) {
+            throw boom.conflict(`El serial ${serial.bag_pack || serial.serial} no esta disponible`);
+          }
 
-        const [relacion] = await db.programacion_serial.findOrCreate({
-          where: {
-            programacion_id: programacion.id,
-            serial_articulo_id: serial.id
-          },
-          defaults: {
+          const [relacion] = await db.programacion_serial.findOrCreate({
+            where: {
+              programacion_id: programacion.id,
+              serial_articulo_id: serial.id
+            },
+            defaults: {
+              id_contenedor: row.id_contenedor || row.contenedorId || null,
+              fecha_uso: row.fecha_uso || row.fecha || programacion.fecha,
+              semana: row.semana || programacion.semana,
+              id_motivo_de_uso: motivoId,
+              id_usuario: row.id_usuario || row.usuarioId || null,
+              activo: row.activo !== false
+            },
+            transaction
+          });
+
+          await db.serial_de_articulos.update({
+            available: false,
+            fecha_de_uso: row.fecha_uso || row.fecha || programacion.fecha,
             id_contenedor: row.id_contenedor || row.contenedorId || null,
-            fecha_uso: row.fecha_uso || row.fecha || programacion.fecha,
-            semana: row.semana || programacion.semana,
-            id_motivo_de_uso: motivoId,
+            cons_movimiento: movimiento.consecutivo,
+            ubicacion_en_contenedor: row.ubicacion_en_contenedor || 'Exterior',
             id_usuario: row.id_usuario || row.usuarioId || null,
-            activo: row.activo !== false
-          },
-          transaction
-        });
+            id_motivo_de_uso: motivoId,
+          }, {
+            where: { id: serial.id },
+            transaction
+          });
 
-        await db.serial_de_articulos.update({
-          available: false,
-          fecha_de_uso: row.fecha_uso || row.fecha || programacion.fecha,
-          id_contenedor: row.id_contenedor || row.contenedorId || null,
-          cons_movimiento: movimiento.consecutivo,
-          ubicacion_en_contenedor: row.ubicacion_en_contenedor || 'Exterior',
-          id_usuario: row.id_usuario || row.usuarioId || null,
-          id_motivo_de_uso: motivoId,
-        }, {
-          where: { id: serial.id },
-          transaction
-        });
-
-        relaciones.push(relacion);
-        serialesUsados.push(serial);
+          relaciones.push(relacion);
+          serialesUsados.push(serial);
+        }
       }
 
       const productosCantidad = serialesUsados.reduce((acc, serial) => {
