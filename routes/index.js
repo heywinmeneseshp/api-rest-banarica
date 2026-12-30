@@ -24,6 +24,7 @@ const movimientosRouter = require("./movimientos.router.js");
 const historialMovimientosRouter = require("./historialMovimientos.router.js");
 const deudasRouter = require("./deudas.router.js");
 const stock = require("./stock.router.js");
+const inventarioRouter = require("./inventario.router.js");
 
 const semanasRouter = require("./administrador/semanas.router.js");
 const documentosRouter = require("./documentos.router")
@@ -104,6 +105,7 @@ function routerApi(app) {
   router.use('/historial-movimientos', historialMovimientosRouter);
   router.use('/deudas', deudasRouter);
   router.use('/stock', stock);
+  router.use('/inventario', inventarioRouter);
 
   router.use('/semanas', semanasRouter);
   router.use('/documentos', documentosRouter);

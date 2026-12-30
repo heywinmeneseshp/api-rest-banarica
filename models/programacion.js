@@ -81,6 +81,7 @@ module.exports = (sequelize, DataTypes) => {
     cierre: DataTypes.STRING,
     salida_destino: DataTypes.STRING,
     estado_listado: DataTypes.STRING,
+    listado_id: DataTypes.INTEGER,
     evidencia_cargada: DataTypes.BOOLEAN,
     evidencia_carpeta_id: DataTypes.STRING,
     evidencia_carpeta_url: DataTypes.STRING,

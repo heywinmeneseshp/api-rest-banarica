@@ -183,47 +183,9 @@ router.post("/",
  *     responses:
  *       200: { description: OK }
  */
-router.patch("/:id",
-  validatorHandler(actualizarHistorialMovimiento, "body"),
-  async (req, res, next) => {
-    try {
-      const { id } = req.params
-      const body = req.body;
-      const item = await service.update(id, body)
-      res.json({
-        message: 'El item fue actualizado',
-        data: item,
-        id
-      })
-    } catch (error) {
-      next(error);
-    }
-  });
-
-//ELIMINAR
-/**
- * @swagger
- * /historial-movimientos/{id}:
- *   delete:
- *     summary: Elimina un registro
- *     tags: [Historial-movimientos]
- *     security: []
- *     parameters:
- *       - in: path
- *         name: id
- *         required: true
- *         schema: { type: string }
- *     responses:
- *       200: { description: OK }
- */
-router.delete("/:id", async (req, res, next) => {
-  const { id } = req.params
-  try {
-    const result = await service.delete(id)
-    res.json(result)
-  } catch (error) {
-    next(error);
-  }
-});
+// El historial es el registro de auditoria del inventario: no se edita ni se borra. Un error se
+// corrige con un movimiento contrario (ajuste) para que quede el rastro.
+router.patch("/:id", (req, res) => res.status(405).json({ message: 'El historial no se puede editar. Haz un ajuste para corregir.' }));
+router.delete("/:id", (req, res) => res.status(405).json({ message: 'El historial no se puede borrar. Haz un ajuste para corregir.' }));
 
 module.exports = router;

@@ -355,6 +355,30 @@ class ProgramacionSerialesService {
     else await db.programacion_contenedor.create({ programacion_id: programacionId, id_contenedor: contenedorId, ...datos }, { transaction });
   }
 
+  // Vincula el contenedor a las programaciones y a sus seriales pendientes, dentro de `transaction`.
+  async vincularEnTransaccion(rows, transaction) {
+    const updated = [];
+    const contenedorIds = new Set();
+    for (const row of rows) {
+      const programacionId = row.programacion_id || row.programacionId;
+      if (!programacionId) continue;
+      const contenedorId = await this.resolveContenedorId(row, transaction);
+      if (!contenedorId) continue;
+      contenedorIds.add(contenedorId);
+      await this.vincularProgramacionContenedor(programacionId, contenedorId, row.contenedor, transaction);
+      const relaciones = await db.programacion_serial.findAll({
+        where: { programacion_id: programacionId, activo: true, id_contenedor: null },
+        transaction
+      });
+      for (const relacion of relaciones) {
+        await relacion.update({ id_contenedor: contenedorId }, { transaction });
+        await db.serial_de_articulos.update({ id_contenedor: contenedorId }, { where: { id: relacion.serial_articulo_id }, transaction });
+        updated.push(relacion.id);
+      }
+    }
+    return { updated, contenedorIds: [...contenedorIds] };
+  }
+
   async vincularContenedores(payload, usuario = null) {
     const rows = this.normalizeRows(payload);
     if (!rows.length) {
@@ -363,46 +387,11 @@ class ProgramacionSerialesService {
 
     const transaction = await db.sequelize.transaction();
     try {
-      const updated = [];
-      const contenedorIds = new Set();
-
-      for (const row of rows) {
-        const programacionId = row.programacion_id || row.programacionId;
-        if (!programacionId) {
-          continue;
-        }
-
-        const contenedorId = await this.resolveContenedorId(row, transaction);
-        if (!contenedorId) {
-          continue;
-        }
-
-        contenedorIds.add(contenedorId);
-        await this.vincularProgramacionContenedor(programacionId, contenedorId, row.contenedor, transaction);
-
-        const relaciones = await db.programacion_serial.findAll({
-          where: {
-            programacion_id: programacionId,
-            activo: true,
-            id_contenedor: null
-          },
-          transaction
-        });
-
-        await Promise.all(relaciones.map(async (relacion) => {
-          await relacion.update({ id_contenedor: contenedorId }, { transaction });
-          await db.serial_de_articulos.update(
-            { id_contenedor: contenedorId },
-            { where: { id: relacion.serial_articulo_id }, transaction }
-          );
-          updated.push(relacion.id);
-        }));
-      }
-
+      const { updated, contenedorIds } = await this.vincularEnTransaccion(rows, transaction);
       await transaction.commit();
 
       // Termografos de un tipo que el cliente no usa en esa fruta: aviso en pantalla y correo (no detiene nada).
-      const alertasTermografo = await termografoTipos.verificarYAvisar([...contenedorIds], usuario);
+      const alertasTermografo = await termografoTipos.verificarYAvisar(contenedorIds, usuario);
 
       return {
         message: 'Contenedores vinculados a seriales del programador',

@@ -421,7 +421,9 @@ router.post("/",
       const data = {
         ...body
       }
-      const itemNuevo = await service.create(data);
+      const itemNuevo = Array.isArray(data.lineas) && data.lineas.length
+        ? await service.crearConLineas(data)
+        : await service.create(data);
       res.json({
         message: "item creado",
         data: itemNuevo

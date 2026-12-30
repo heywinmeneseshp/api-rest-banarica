@@ -29,7 +29,7 @@ class MovimientosService {
       const nextNum = (Number(maxResult?.dataValues?.maxId) || 0) + 1;
       const consecutivo = `${data.prefijo}-${nextNum}`;
       const itemNuevo = { consecutivo, ...data };
-console.log(itemNuevo)
+
       // Crea un nuevo movimiento dentro de la transacción
       const item = await db.movimientos.create(itemNuevo, { transaction: t });
 
@@ -55,7 +55,7 @@ console.log(itemNuevo)
       return item;
     } catch (error) {
       // Rollback de la transacción en caso de error
-      if (t) await t.rollback();
+      if (t && !transaction) await t.rollback();
       
       // Maneja el error
       throw boom.badRequest(error.message || 'Error al crear el movimiento');

@@ -34,7 +34,7 @@ class HistorialMovimientosService {
       return data;
     } catch (error) {
       // Si se creó una transacción, realiza un rollback en caso de error
-      if (t) {
+      if (t && !transaction) {
         await t.rollback();
       }
       // Maneja el error

@@ -1,5 +1,6 @@
 const express = require("express");
 const passport = require('passport');
+const { checkSuperAdminRole } = require('../middlewares/auth.handler');
 
 const StockService = require('../services/stock.service');
 const validatorHandler = require('../middlewares/validator.handler');
@@ -285,6 +286,7 @@ router.patch("/habilitar/:cons_almacen/:cons_producto",
    *       200: { description: OK }
    */
   router.post("/actualizar/:cons_almacen/:cons_producto",
+  checkSuperAdminRole,
   async (req, res, next) => {
     try {
       const { cons_almacen, cons_producto } = req.params
@@ -323,6 +325,7 @@ router.patch("/habilitar/:cons_almacen/:cons_producto",
  *       200: { description: OK }
  */
 router.patch("/actualizar/:cons_almacen/:cons_producto",
+  checkSuperAdminRole,
   async (req, res, next) => {
     try {
       const { cons_almacen, cons_producto } = req.params
@@ -361,6 +364,7 @@ router.patch("/actualizar/:cons_almacen/:cons_producto",
  *       200: { description: OK }
  */
 router.patch("/sumar/:cons_almacen/:cons_producto",
+  checkSuperAdminRole,
   validatorHandler(addAndSubtract, "body"),
   async (req, res, next) => {
     try {
@@ -401,6 +405,7 @@ router.patch("/sumar/:cons_almacen/:cons_producto",
  *       200: { description: OK }
  */
 router.patch("/restar/:cons_almacen/:cons_producto",
+  checkSuperAdminRole,
   validatorHandler(addAndSubtract, "body"),
   async (req, res, next) => {
     try {
@@ -500,7 +505,7 @@ router.get("/:id", async (req, res, next) => {
  *     responses:
  *       200: { description: OK }
  */
-router.delete("/:cons_almacen/:cons_producto", async (req, res, next) => {
+router.delete("/:cons_almacen/:cons_producto", checkSuperAdminRole, async (req, res, next) => {
   const { cons_almacen, cons_producto } = req.params
   try {
     const result = await service.deleteStock(cons_almacen, cons_producto)

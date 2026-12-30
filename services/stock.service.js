@@ -123,123 +123,34 @@ class StockServices {
     return await db.stock.findAll({ where: { cons_producto: cons_producto }, include: ['almacen', 'producto'] });
   }
 
-  async addAmounts(cons_almacen, cons_producto, body, transaction = null) {
-    let t;
+  // Unico punto que cambia la cantidad de stock. Bloquea la fila (SELECT ... FOR UPDATE) dentro de la
+  // transaccion para que dos movimientos simultaneos no se pisen, y crea la fila si no existe.
+  async ajustarCantidad(cons_almacen, cons_producto, delta, transaction = null) {
+    const t = transaction || await db.sequelize.transaction();
     try {
-      if (!transaction) {
-        t = await db.sequelize.transaction();
-      } else {
-        t = transaction;
+      const n = parseFloat(delta);
+      if (!Number.isFinite(n)) throw boom.badRequest(`Cantidad invalida para ${cons_producto}`);
+      let item = await db.stock.findOne({ where: { cons_almacen, cons_producto }, transaction: t, lock: t.LOCK.UPDATE });
+      if (!item) {
+        item = await db.stock.create({ cons_almacen, cons_producto, cantidad: 0, no_disponible: 0, aviso: null, isBlock: false }, { transaction: t });
       }
-
-      const items = await db.stock.findAll({
-        where: { cons_almacen, cons_producto },
-        transaction: t
-      });
-
-      if (!items[0]) {
-        await db.stock.findOrCreate({
-          where: { cons_almacen, cons_producto, cantidad: body.cantidad, isBlock: false },
-          transaction: t
-        });
-
-        if (!transaction) {
-          await t.commit();
-        }
-
-        return items[0];
-      } else {
-        const suma = parseFloat(items[0].cantidad) + parseFloat(body.cantidad);
-        await db.stock.update(
-          { cantidad: suma },
-          { where: { cons_almacen, cons_producto }, transaction: t }
-        );
-
-        const data = { cons_producto, cantidad: suma };
-
-        await this.handlePre33Alert(cons_almacen, cons_producto, suma, items[0], t);
-
-        if (!transaction) {
-          await t.commit();
-        }
-
-        return { message: "El item fue actualizado", data };
-      }
-
+      const nuevaCantidad = parseFloat(item.cantidad || 0) + n;
+      await db.stock.update({ cantidad: nuevaCantidad }, { where: { cons_almacen, cons_producto }, transaction: t });
+      await this.handlePre33Alert(cons_almacen, cons_producto, nuevaCantidad, item, t);
+      if (!transaction) await t.commit();
+      return { message: 'El item fue actualizado', data: { cons_almacen, cons_producto, cantidad: nuevaCantidad } };
     } catch (error) {
-      if (t) {
-        await t.rollback();
-      }
-      throw boom.badRequest(error.message || 'Error al actualizar el stock');
+      if (!transaction) await t.rollback();
+      throw error.isBoom ? error : boom.badRequest(error.message || 'Error al actualizar el stock');
     }
   }
 
+  async addAmounts(cons_almacen, cons_producto, body, transaction = null) {
+    return this.ajustarCantidad(cons_almacen, cons_producto, Math.abs(parseFloat(body.cantidad)), transaction);
+  }
+
   async subtractAmounts(cons_almacen, cons_producto, body, transaction = null) {
-    let t;
-    try {
-      t = transaction || await db.sequelize.transaction();
-      console.log(`Buscando stock: ${cons_producto} en ${cons_almacen}, cantidad a restar: ${body.cantidad}`);
-
-      const item = await db.stock.findOne({
-        where: {
-          cons_almacen: cons_almacen,
-          cons_producto: cons_producto
-        },
-        transaction: t
-      });
-
-      let nuevaCantidad;
-
-      if (!item) {
-        console.log(`Producto ${cons_producto} no encontrado en almacen ${cons_almacen}. Creando registro...`);
-
-        await db.stock.create({
-          cons_almacen: cons_almacen,
-          cons_producto: cons_producto,
-          cantidad: 0,
-          no_disponible: 0,
-          aviso: null,
-          isBlock: false
-        }, { transaction: t });
-
-        console.log(`Registro creado para ${cons_producto} en ${cons_almacen}`);
-
-        nuevaCantidad = 0 - parseFloat(body.cantidad);
-      } else {
-        nuevaCantidad = parseFloat(item.cantidad) - parseFloat(body.cantidad);
-      }
-
-      await db.stock.update(
-        { cantidad: nuevaCantidad },
-        { where: { cons_almacen: cons_almacen, cons_producto: cons_producto }, transaction: t }
-      );
-
-      const data = {
-        cons_producto: cons_producto,
-        cantidad: nuevaCantidad,
-        cons_almacen: cons_almacen
-      };
-
-      console.log(`Stock actualizado: ${cons_producto} en ${cons_almacen}, nueva cantidad: ${nuevaCantidad}`);
-
-      await this.handlePre33Alert(cons_almacen, cons_producto, nuevaCantidad, item, t);
-
-      if (!transaction) {
-        await t.commit();
-      }
-
-      return {
-        message: item ? "El item fue actualizado" : "Registro creado y actualizado",
-        data: data
-      };
-
-    } catch (error) {
-      if (t && !transaction) {
-        await t.rollback();
-      }
-      console.error('Error en subtractAmounts:', error);
-      throw error;
-    }
+    return this.ajustarCantidad(cons_almacen, cons_producto, -Math.abs(parseFloat(body.cantidad)), transaction);
   }
 
   async handlePre33Alert(cons_almacen, cons_producto, nuevaCantidad, item, transaction) {
@@ -274,6 +185,38 @@ class StockServices {
           { where: { cons_almacen, cons_producto }, transaction }
         );
       }
+    }
+  }
+
+  // Seriales (precintos, etc.) usados en una exportacion: quedan como usados con el EX y, si su articulo
+  // no se desconto ya por el combo, se descuenta aqui con su historial. Todo en la transaccion del EX.
+  async exportarSeriales(seriales, almacen, movimiento, yaDescontados, t) {
+    const descontar = {};
+    for (const s of seriales) {
+      const serial = String(s?.serial || '').trim();
+      const cons_producto = s?.cons_producto;
+      if (!serial || !cons_producto) continue;
+      const item = await db.serial_de_articulos.findOne({ where: { serial, cons_producto }, transaction: t, lock: t.LOCK.UPDATE });
+      if (!item) {
+        await db.serial_de_articulos.create({
+          cons_producto, serial, bag_pack: 'null', s_pack: 'null', m_pack: 'null', l_pack: 'null',
+          cons_almacen: almacen, cons_movimiento: movimiento.consecutivo, fecha_de_uso: movimiento.fecha, available: false,
+        }, { transaction: t });
+        continue;
+      }
+      if (item.available && !yaDescontados.has(cons_producto)) {
+        const k = `${item.cons_almacen}|${cons_producto}`;
+        descontar[k] = (descontar[k] || 0) + 1;
+      }
+      await item.update({ available: false, cons_almacen: almacen, cons_movimiento: movimiento.consecutivo, fecha_de_uso: movimiento.fecha }, { transaction: t });
+    }
+    for (const [k, cantidad] of Object.entries(descontar)) {
+      const [alm, cons_producto] = k.split('|');
+      await this.ajustarCantidad(alm, cons_producto, -cantidad, t);
+      await serviceHistorial.create({
+        cons_movimiento: movimiento.consecutivo, cons_producto, cons_almacen_gestor: alm, cons_almacen_receptor: alm,
+        cons_lista_movimientos: 'EX', tipo_movimiento: 'Salida', razon_movimiento: 'Exportacion', cantidad,
+      }, t);
     }
   }
 
@@ -328,6 +271,10 @@ class StockServices {
           cantidad,
         };
         await serviceHistorial.create(historial, t);
+      }
+
+      if (Array.isArray(body.seriales) && body.seriales.length) {
+        await this.exportarSeriales(body.seriales, almacen, movimientoR, new Set(productMap.keys()), t);
       }
 
       await t.commit();

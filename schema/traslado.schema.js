@@ -37,7 +37,8 @@ const realizarTraslado = Joi.object({
   semana: semana.required(),
   fecha_salida: fecha.required(),
   fecha_entrada: fecha,
-  observaciones: observaciones
+  observaciones: observaciones,
+  lineas: Joi.array().items(Joi.object({ cons_producto: Joi.string().required(), cantidad: Joi.number().positive().required() }))
 });
 
 const modificarTraslado = Joi.object({

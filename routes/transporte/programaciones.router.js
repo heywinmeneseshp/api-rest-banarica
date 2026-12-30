@@ -113,6 +113,26 @@ router.get("/vuce/usuarios", passport.authenticate("jwt", { session: false }), a
   }
 });
 
+// Sincronizacion Programador -> Listado (vista previa y aplicar usan el mismo plan).
+const SincronizacionListadoService = require("../../services/transporte/sincronizacionListado.service");
+const { idempotencia } = require("../../middlewares/idempotencia.handler");
+const sincronizacion = new SincronizacionListadoService();
+router.post("/sincronizar-listado/vista-previa", passport.authenticate("jwt", { session: false }), async (req, res, next) => {
+  try {
+    const { fechaInicio, fechaFin } = req.body || {};
+    res.json(await sincronizacion.vistaPrevia({ fechaInicio, fechaFin }));
+  } catch (error) { next(error); }
+});
+router.post("/sincronizar-listado/aplicar", passport.authenticate("jwt", { session: false }), idempotencia, async (req, res, next) => {
+  try {
+    const { fechaInicio, fechaFin, quitarListadoIds } = req.body || {};
+    res.json(await sincronizacion.aplicar({ fechaInicio, fechaFin, quitarListadoIds }, req.user?.username));
+  } catch (error) { next(error); }
+});
+router.get("/sincronizar-listado/historial", passport.authenticate("jwt", { session: false }), async (req, res, next) => {
+  try { res.json(await sincronizacion.historial(req.query.limit)); } catch (error) { next(error); }
+});
+
 router.post("/paginar", passport.authenticate("jwt", { session: false }), async (req, res, next) => {
   try {
     const { page, limit } = req.query;

@@ -96,6 +96,8 @@ async function startServer() {
 
     // Conciliacion diaria con Corbana (solo en produccion y si la integracion esta configurada).
     require('./services/logistica/corbanaSync.job').iniciar();
+    // Conciliacion diaria del inventario (solo en produccion).
+    require('./services/inventarioConciliacion.job').iniciar();
   } catch (error) {
     console.error('Server bootstrap failed', error);
     process.exit(1);

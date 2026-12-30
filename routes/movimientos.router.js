@@ -165,8 +165,10 @@ async (req, res, next) => {
     // Ajuste corriente tambien usa este mismo PATCH para editar fecha/semana
     // y esa parte debe seguir abierta a cualquier usuario autenticado, asi
     // que el gateo es por los campos que llegan, no por la ruta entera.
-    if (('pendiente' in body || 'aprobado_por' in body)) {
-      checkSuperAdminRole(req, res, (err) => { if (err) throw err; });
+    // Aprobar/rechazar ya no se hace aqui: se hace con /inventario/pendiente/:consecutivo/resolver,
+    // que tambien mueve el stock en la misma transaccion.
+    if ('pendiente' in body || 'aprobado_por' in body) {
+      return res.status(400).json({ message: 'Usa /inventario/pendiente/:consecutivo/resolver para aprobar o rechazar.' });
     }
     const item = await service.update(id, body)
     res.json({
@@ -195,7 +197,7 @@ async (req, res, next) => {
  *     responses:
  *       200: { description: OK }
  */
-router.delete("/:id", async (req, res, next) => {
+router.delete("/:id", checkSuperAdminRole, async (req, res, next) => {
   const { id } = req.params
   try {
     const result = await service.delete(id)

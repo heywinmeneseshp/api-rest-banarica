@@ -7,7 +7,7 @@ const SeguridadService = require('../../services/seguridad/seguridad.service')
 const service = new SeguridadService()
 const CoberturaService = require('../../services/seguridad/cobertura.service')
 const coberturaService = new CoberturaService()
-const { checkPermisoCobertura, checkPermisoBoton } = require('../../middlewares/auth.handler')
+const { checkPermisoCobertura, checkPermisoBoton, normalizeRole, ROLES } = require('../../middlewares/auth.handler')
 
 // Cobertura de stock (promedio mensual de consumo, alerta y pedido sugerido por proveedor).
 // Solo Super administrador o usuarios con el permiso `disponibles_cobertura`.
@@ -217,8 +217,14 @@ router.post("/cargar-seriales", permisoSobrescribir, async (req, res, next) => {
 // Actualiza el stock de Seguridad con la cantidad de seriales disponibles (Consulta de disponibles > Resumen).
 router.post("/sincronizar-stock", passport.authenticate('jwt', { session: false }), async (req, res, next) => {
   try {
-    const { almacenes, productos, origen } = req.body || {}
-    res.json(await service.sincronizarStockDisponible({ almacenes, productos, origen, username: req.user?.username }))
+    // Ultimo recurso: reemplaza la cantidad por los seriales disponibles. Solo Super administrador y con
+    // motivo, que queda en stock_ajustes. Para ver diferencias sin cambiar nada: POST /inventario/conciliacion.
+    if (normalizeRole(req.user?.id_rol) !== ROLES.SUPER_ADMIN) {
+      return res.status(403).json({ message: 'Solo el Super administrador puede ajustar el stock a los seriales disponibles.' })
+    }
+    const { almacenes, productos, motivo } = req.body || {}
+    if (!String(motivo || '').trim()) return res.status(400).json({ message: 'Debes indicar el motivo del ajuste.' })
+    res.json(await service.sincronizarStockDisponible({ almacenes, productos, origen: `Sincronizar: ${String(motivo).trim().slice(0, 180)}`, username: req.user?.username }))
   } catch (e) {
     next(e)
   }
@@ -464,7 +470,7 @@ router.post("/revertir-masivo",
   async (req, res, next) => {
     try {
       const { seriales } = req.body;
-      const result = await service.revertirSerialsMasivo(seriales);
+      const result = await service.revertirSerialsMasivo(seriales, req.user);
       res.json(result);
     } catch (e) {
       next(e);
@@ -696,7 +702,7 @@ router.post("/revertir-seriales-contenedor",
   async (req, res, next) => {
     try {
       const { id_contenedor, serial_ids } = req.body;
-      const result = await service.revertirSerialesContenedor(id_contenedor, serial_ids);
+      const result = await service.revertirSerialesContenedor(id_contenedor, serial_ids, req.user);
       res.json(result);
     } catch (e) {
       next(e);

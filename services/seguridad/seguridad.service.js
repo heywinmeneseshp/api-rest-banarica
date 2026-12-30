@@ -1745,21 +1745,59 @@ class SeguridadService {
     return n;
   }
 
-  async revertirSerialsMasivo(seriales) {
+  // Devuelve seriales usados al inventario como un movimiento real: AJ de entrada con historial,
+  // suma al stock y limpia el uso (fecha, contenedor, movimiento).
+  async revertirSeriales(where, user = null, observaciones = 'Reverso de uso de seriales') {
+    const t = await db.sequelize.transaction();
+    try {
+      const seriales = await db.serial_de_articulos.findAll({ where, transaction: t, lock: t.LOCK.UPDATE });
+      if (!seriales.length) {
+        await t.commit();
+        return { message: 'No hay seriales usados para revertir', count: 0 };
+      }
+      const hoy = new Date().toISOString().slice(0, 10);
+      const mov = await movimientoService.create({
+        prefijo: 'AJ', pendiente: false, fecha: hoy, observaciones,
+        realizado_por: user?.username || null, aprobado_por: user?.username || null,
+      }, t);
+      const ids = seriales.map((s) => s.id);
+      await db.serial_de_articulos.update(
+        { available: true, id_contenedor: null, revisado: null, fecha_de_uso: null, cons_movimiento: mov.consecutivo, id_motivo_de_uso: null, ubicacion_en_contenedor: null },
+        { where: { id: { [Op.in]: ids } }, transaction: t },
+      );
+      const cuenta = {};
+      for (const s of seriales) {
+        const k = `${s.cons_almacen}|${s.cons_producto}`;
+        cuenta[k] = (cuenta[k] || 0) + 1;
+      }
+      for (const [k, cantidad] of Object.entries(cuenta)) {
+        const [alm, cons_producto] = k.split('|');
+        await stockService.ajustarCantidad(alm, cons_producto, cantidad, t);
+        await historialMovimientoService.create({
+          cons_movimiento: mov.consecutivo, cons_producto, cons_almacen_gestor: alm, cons_almacen_receptor: alm,
+          cons_lista_movimientos: 'AJ', tipo_movimiento: 'Entrada', razon_movimiento: 'Reverso de uso', cantidad,
+        }, t);
+      }
+      await this.desvincularDelProgramador(ids, t);
+      await t.commit();
+      return { message: `${seriales.length} serial(es) revertido(s) al inventario en ${mov.consecutivo}`, count: seriales.length, cons_movimiento: mov.consecutivo };
+    } catch (e) {
+      await t.rollback();
+      throw e.isBoom ? e : boom.badRequest(e.message || 'No fue posible revertir los seriales');
+    }
+  }
+
+  async revertirSerialsMasivo(seriales, user = null) {
     if (!Array.isArray(seriales) || seriales.length === 0) {
       throw boom.badRequest('Debe indicar al menos un serial');
     }
-    const afectados = await db.serial_de_articulos.findAll({
-      where: { serial: { [Op.in]: seriales }, available: false },
-      attributes: ['id'],
-      raw: true,
-    });
-    const [count] = await db.serial_de_articulos.update(
-      { available: true, id_contenedor: null, revisado: null },
-      { where: { serial: { [Op.in]: seriales }, available: false } }
-    );
-    await this.desvincularDelProgramador(afectados.map((x) => x.id));
-    return { message: `${count} serial(es) revertido(s) al inventario`, count };
+    // Un valor que sea un Serial Externo (bag_pack) revierte el kit completo; uno interno, solo esa pieza.
+    const valores = seriales.map((x) => String(x || '').trim()).filter(Boolean);
+    return this.revertirSeriales({
+      available: false,
+      dado_de_baja: false,
+      [Op.or]: [{ serial: { [Op.in]: valores } }, { bag_pack: { [Op.in]: valores } }],
+    }, user);
   }
 
   async transferirContenedor(seriales, id_contenedor) {
@@ -2369,19 +2407,13 @@ class SeguridadService {
     }
   }
 
-  async revertirSerialesContenedor(id_contenedor, serial_ids = []) {
+  async revertirSerialesContenedor(id_contenedor, serial_ids = [], user = null) {
     if (!id_contenedor) throw boom.badRequest('Debes indicar el id del contenedor');
     const where = { id_contenedor, available: false, dado_de_baja: false };
     if (Array.isArray(serial_ids) && serial_ids.length > 0) {
       where.id = { [Op.in]: serial_ids };
     }
-    const afectados = await db.serial_de_articulos.findAll({ where, attributes: ['id'], raw: true });
-    const [count] = await db.serial_de_articulos.update(
-      { available: true },
-      { where }
-    );
-    await this.desvincularDelProgramador(afectados.map((x) => x.id));
-    return { message: 'Seriales revertidos al inventario', count };
+    return this.revertirSeriales(where, user, `Reverso de seriales del contenedor ${id_contenedor}`);
   }
 }
 

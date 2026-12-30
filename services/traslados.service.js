@@ -1,6 +1,7 @@
 
 const boom = require('@hapi/boom');
 const { Op } = require("sequelize");
+const { expandirKits } = require('./seguridad/kits.helper');
 const db = require('../models');
 const StockService = require('./stock.service');
 const HistorialMovimientosService = require('./historialMovimientos.service');
@@ -36,6 +37,32 @@ class TrasladosService {
     } catch (error) {
       if (ownTransaction) await t.rollback();
       throw error;
+    }
+  }
+
+  // Traslado de articulos sin serial: encabezado y detalle (historial) en una sola transaccion.
+  // El stock se mueve al recibirlo, como antes.
+  async crearConLineas(data) {
+    const { lineas, ...encabezado } = data;
+    const t = await db.sequelize.transaction();
+    try {
+      const traslado = await this.create(encabezado, t);
+      for (const l of lineas) {
+        await historialService.create({
+          cons_movimiento: traslado.consecutivo,
+          cons_producto: l.cons_producto,
+          cons_almacen_gestor: encabezado.origen,
+          cons_almacen_receptor: encabezado.destino,
+          cons_lista_movimientos: 'TR',
+          tipo_movimiento: 'Traslado',
+          cantidad: l.cantidad,
+        }, t);
+      }
+      await t.commit();
+      return traslado;
+    } catch (e) {
+      await t.rollback();
+      throw e;
     }
   }
 
@@ -96,6 +123,10 @@ class TrasladosService {
         throw boom.badRequest('Algunos seriales ya no estan disponibles en el almacen origen.');
       }
 
+      // Items pedidos por Serial Externo viajan con el kit completo.
+      const todos = await expandirKits(seriales, { cons_almacen: origen, available: true }, t,
+        items.filter((i) => !i.id && !i.serial && i.bag_pack).map((i) => i.bag_pack));
+
       const traslado = await this.create({
         transportadora: "No aplica",
         conductor: "No aplica",
@@ -110,23 +141,12 @@ class TrasladosService {
         creado_por: creado_por || null,
       }, t);
 
-      if (items.length > 0) {
-        await db.serial_de_articulos.update(
-          { cons_almacen: destino },
-          {
-            where: {
-              cons_almacen: origen,
-              [Op.or]: [
-                ...(itemsWithId.length > 0 ? [{ id: { [Op.in]: itemsWithId.map((item) => item.id) } }] : []),
-                ...(identifierFilters.length > 0 ? identifierFilters : []),
-              ],
-            },
-            transaction: t,
-          }
-        );
-      }
+      await db.serial_de_articulos.update(
+        { cons_almacen: destino },
+        { where: { id: { [Op.in]: todos.map((x) => x.id) } }, transaction: t }
+      );
 
-      const cantidadesPorProducto = items.reduce((acc, item) => {
+      const cantidadesPorProducto = todos.reduce((acc, item) => {
         acc[item.cons_producto] = (acc[item.cons_producto] || 0) + 1;
         return acc;
       }, {});
@@ -257,11 +277,14 @@ class TrasladosService {
 
       // Reservar los seriales: se marcan como no disponibles y se etiquetan con el
       // consecutivo del traslado, pero NO cambian de almacen hasta que se acepte.
+      // Items pedidos por Serial Externo viajan con el kit completo.
+      const todos = await expandirKits(seriales, { cons_almacen: origen, available: true }, t,
+        items.filter((i) => !i.id && !i.serial && i.bag_pack).map((i) => i.bag_pack));
       await db.serial_de_articulos.update(
         { available: false, cons_movimiento: traslado.consecutivo },
         {
           where: {
-            id: { [Op.in]: seriales.map((s) => s.id) },
+            id: { [Op.in]: todos.map((s) => s.id) },
           },
           transaction: t,
         }
