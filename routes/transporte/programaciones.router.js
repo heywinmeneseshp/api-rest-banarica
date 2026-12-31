@@ -316,6 +316,15 @@ router.post("/",
  *     responses:
  *       200: { description: Programacion actualizada }
  */
+router.patch("/estado-listado", passport.authenticate("jwt", { session: false }), async (req, res, next) => {
+  try {
+    const { normalizeRole, ROLES } = require("../../middlewares/auth.handler");
+    if (normalizeRole(req.user?.id_rol) !== normalizeRole(ROLES.SUPER_ADMIN)) throw require("@hapi/boom").forbidden("Solo el Super administrador puede cambiar el estado");
+    const { ids, estado_listado } = req.body || {};
+    res.json(await service.cambiarEstadoListadoMasivo(ids, estado_listado, req.user?.username));
+  } catch (error) { next(error); }
+});
+
 router.patch("/:id",
   passport.authenticate("jwt", { session: false }),
   async (req, res, next) => {

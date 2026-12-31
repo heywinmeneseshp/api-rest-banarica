@@ -500,6 +500,34 @@ class ProgramacionService {
     return { message: "El item fue actualizado", id };
   }
 
+  // Cambia el estado del Listado de varias lineas a la vez (y de sus hermanas del mismo contenedor y
+  // fecha, igual que el cambio de una sola). Deja historial por cada linea que cambia.
+  async cambiarEstadoListadoMasivo(ids = [], estadoListado, usuario = null) {
+    if (![ESTADO_LISTADO_PENDIENTE, 'actualizado'].includes(estadoListado)) throw boom.badRequest('Estado no valido');
+    const unicos = [...new Set((ids || []).map(Number).filter(Boolean))];
+    if (!unicos.length) throw boom.badRequest('Selecciona al menos una linea');
+    if (unicos.length > 2000) throw boom.badRequest('Maximo 2000 lineas por cambio');
+    const t = await db.sequelize.transaction();
+    try {
+      const base = await db.programacion.findAll({ where: { id: { [Op.in]: unicos } }, transaction: t });
+      const grupos = base.filter((r) => String(r.contenedor || '').trim() && r.fecha).map((r) => ({ contenedor: r.contenedor, fecha: r.fecha }));
+      const where = grupos.length ? { [Op.or]: [{ id: { [Op.in]: unicos } }, ...grupos] } : { id: { [Op.in]: unicos } };
+      const filas = await db.programacion.findAll({ where: { ...where, estado_listado: { [Op.ne]: estadoListado } }, transaction: t });
+      if (filas.length) {
+        await db.programacion.update({ estado_listado: estadoListado }, { where: { id: { [Op.in]: filas.map((f) => f.id) } }, transaction: t });
+      }
+      await t.commit();
+      for (const f of filas) {
+        const antes = f.toJSON();
+        await this.registrarHistorial({ programacion_id: f.id, accion: 'editado', usuario, datosAnteriores: antes, datosNuevos: { ...antes, estado_listado: estadoListado } });
+      }
+      return { message: 'Estado actualizado', seleccionadas: base.length, cambiadas: filas.length, ids: filas.map((f) => f.id) };
+    } catch (e) {
+      await t.rollback();
+      throw e;
+    }
+  }
+
   async sincronizarEstadoHermanos(contenedor, fecha, estadoListado, excludeId) {
     if (!contenedor || !fecha || !estadoListado) return;
     await db.programacion.update(
